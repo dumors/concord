@@ -100,6 +100,7 @@ pub(crate) struct GroupParts {
     pub exclude_filter: Vec<Matcher>,
     pub exclude_type: Vec<String>,
     pub own_check: Option<Arc<Check>>,
+    pub bandwidth_url: Option<TestUrl>,
     pub test_timeout: Duration,
     pub max_failed: u32,
     pub interval: Duration,
@@ -180,6 +181,10 @@ impl Group {
 
     pub(crate) fn only_direct(&self) -> bool {
         self.only_direct
+    }
+
+    pub(crate) fn bandwidth_url(&self) -> Option<&TestUrl> {
+        self.parts.bandwidth_url.as_ref()
     }
 
     pub fn policy(&self) -> &Policy {
@@ -674,6 +679,12 @@ impl Group {
             *previous = Some(node.clone());
             return node.clone();
         }
+        if let Some(bandwidth_url) = &self.parts.bandwidth_url
+            && let Some(chosen) = self.widest(previous, nodes, url, bandwidth_url)
+        {
+            *previous = Some(chosen.clone());
+            return chosen;
+        }
         let mut fast = nodes
             .first()
             .cloned()
@@ -704,6 +715,38 @@ impl Group {
         let chosen = keep.cloned().unwrap_or(fast);
         *previous = Some(chosen.clone());
         chosen
+    }
+
+    /// The widest measured member, unless the previous pick is within two
+    /// thirds of it: bandwidth probes are noisy and switching drops streams.
+    fn widest(
+        &self,
+        previous: &Option<Node>,
+        nodes: &[Node],
+        url: &TestUrl,
+        bandwidth_url: &TestUrl,
+    ) -> Option<Node> {
+        let mut best: Option<(&Node, u32)> = None;
+        for node in nodes {
+            if !node.health().alive_for(url) {
+                continue;
+            }
+            let kbps = node.health().bandwidth_for(bandwidth_url);
+            if kbps > 0 && best.is_none_or(|(_, top)| kbps > top) {
+                best = Some((node, kbps));
+            }
+        }
+        let (best, top) = best?;
+        if let Some(prev) = previous
+            && nodes.iter().any(|node| prev.same(node))
+            && prev.health().alive_for(url)
+        {
+            let kept = u64::from(prev.health().bandwidth_for(bandwidth_url));
+            if kept > 0 && kept * 3 >= u64::from(top) * 2 {
+                return Some(prev.clone());
+            }
+        }
+        Some(best.clone())
     }
 
     /// The name the host shows as the current pick; empty for load balancing.

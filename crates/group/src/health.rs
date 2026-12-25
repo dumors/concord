@@ -58,6 +58,7 @@ pub(crate) struct Delays {
 struct State {
     alive: bool,
     history: VecDeque<DelayRecord>,
+    bandwidth_kbps: u32,
 }
 
 impl State {
@@ -65,6 +66,7 @@ impl State {
         State {
             alive: true,
             history: VecDeque::new(),
+            bandwidth_kbps: 0,
         }
     }
 
@@ -216,6 +218,42 @@ impl NodeHealth {
         }
     }
 
+    /// Kilobits per second from the last bandwidth probe at `url`; 0 when none ran.
+    pub fn bandwidth_for(&self, url: &TestUrl) -> u32 {
+        let inner = self.lock();
+        inner.extra.get(url).map_or(0, |state| state.bandwidth_kbps)
+    }
+
+    pub(crate) fn record_bandwidth(&self, url: &TestUrl, kbps: u32) {
+        {
+            let mut inner = self.lock();
+            inner.admit(History::Configured, url);
+            inner
+                .extra
+                .entry(url.clone())
+                .or_insert_with(State::new)
+                .bandwidth_kbps = kbps;
+        }
+        self.notify_watchers();
+    }
+
+    fn notify_watchers(&self) {
+        let mut watchers = lock(&self.watchers);
+        let mut index = 0;
+        while index < watchers.len() {
+            let live = watchers.get(index).and_then(|(weak, _)| weak.upgrade());
+            match live {
+                Some(watcher) => {
+                    watcher.notify();
+                    index += 1;
+                }
+                None => {
+                    watchers.swap_remove(index);
+                }
+            }
+        }
+    }
+
     pub(crate) fn delays_for(&self, url: &TestUrl) -> Option<Delays> {
         let inner = self.lock();
         let state = inner.extra.get(url)?;
@@ -312,20 +350,7 @@ impl NodeHealth {
                 ..record
             });
         }
-        let mut watchers = lock(&self.watchers);
-        let mut index = 0;
-        while index < watchers.len() {
-            let live = watchers.get(index).and_then(|(weak, _)| weak.upgrade());
-            match live {
-                Some(watcher) => {
-                    watcher.notify();
-                    index += 1;
-                }
-                None => {
-                    watchers.swap_remove(index);
-                }
-            }
-        }
+        self.notify_watchers();
     }
 }
 
@@ -442,6 +467,15 @@ mod tests {
         assert!(has("asked0"));
         assert!(!has("asked1"));
         assert!(has("checked"));
+    }
+
+    #[test]
+    fn bandwidth_is_kept_per_url() {
+        let health = NodeHealth::default();
+        assert_eq!(health.bandwidth_for(&key("bw")), 0);
+        health.record_bandwidth(&key("bw"), 12_000);
+        assert_eq!(health.bandwidth_for(&key("bw")), 12_000);
+        assert_eq!(health.bandwidth_for(&key("other")), 0);
     }
 
     #[test]

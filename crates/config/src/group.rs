@@ -93,6 +93,8 @@ pub struct GroupDef {
     pub hidden: bool,
     pub icon: String,
     pub tolerance: u16,
+    pub bandwidth_url: Option<TestUrl>,
+    pub bandwidth_candidates: u32,
     pub policy_priority: Vec<PriorityRule>,
     pub default_selected: String,
     pub strategy: LbStrategy,
@@ -171,6 +173,8 @@ fn parse_policy_priority(text: &str, f: &mut Fields<'_>) -> Vec<PriorityRule> {
 
 fn read_smart(def: &mut GroupDef, f: &mut Fields<'_>) -> Result<()> {
     def.tolerance = u16::try_from(f.u32("tolerance")?).unwrap_or(u16::MAX);
+    def.bandwidth_url = f.exact_string("bandwidth-url")?.and_then(TestUrl::new);
+    def.bandwidth_candidates = f.u32("bandwidth-candidates")?;
     def.policy_priority = parse_policy_priority(&f.string("policy-priority")?, f);
     for (key, why) in [
         ("uselightgbm", "this core does not use a LightGBM model"),
@@ -247,6 +251,11 @@ pub fn parse_with_filter(map: &Map) -> Result<(GroupDef, Option<CompiledFilter>)
     match def.kind {
         GroupKind::UrlTest => {
             def.tolerance = u16::try_from(f.u32("tolerance")?).unwrap_or(u16::MAX);
+            def.bandwidth_url = f
+                .exact_string("bandwidth-url")
+                .map_err(decode)?
+                .and_then(TestUrl::new);
+            def.bandwidth_candidates = f.u32("bandwidth-candidates")?;
         }
         GroupKind::Smart => read_smart(&mut def, &mut f)?,
         GroupKind::Select => def.default_selected = f.string("default-selected")?,
@@ -431,6 +440,16 @@ mod tests {
     fn type_specific_options() {
         let def = group(json!({"name": "t", "type": "url-test", "proxies": ["a"], "tolerance": "50", "lazy": false})).unwrap();
         assert_eq!((def.tolerance, def.lazy), (50, false));
+        let def = group(json!({
+            "name": "s", "type": "smart", "proxies": ["a"],
+            "bandwidth-url": "https://example.com/10mb.test", "bandwidth-candidates": 3
+        }))
+        .unwrap();
+        assert_eq!(
+            def.bandwidth_url.as_deref(),
+            Some("https://example.com/10mb.test")
+        );
+        assert_eq!(def.bandwidth_candidates, 3);
         let def = group(json!({"name": "l", "type": "load-balance", "proxies": ["a"], "strategy": "sticky-sessions", "hash-key": "in-user"})).unwrap();
         assert_eq!(def.strategy, LbStrategy::StickySessions);
         assert!(group(json!({"name": "l", "type": "load-balance", "strategy": "round-robin", "hash-key": "in-user"})).is_err());

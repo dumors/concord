@@ -80,10 +80,20 @@ pub struct Check {
     interval: AtomicU64,
     lazy: bool,
     extras: Mutex<Vec<Arc<PlanRow>>>,
+    bandwidth: Mutex<Option<BandwidthPlan>>,
     base: Instant,
     last_touch: AtomicU64,
     kick: Notify,
     round: tokio::sync::Mutex<Memo>,
+}
+
+/// After a delay round, the lowest-delay members download from `url` one at a
+/// time so the probes do not share the local link with each other.
+#[derive(Clone)]
+pub(crate) struct BandwidthPlan {
+    pub url: TestUrl,
+    pub delay_url: TestUrl,
+    pub candidates: usize,
 }
 
 pub struct CheckParams {
@@ -116,6 +126,7 @@ impl Check {
             }),
             lazy: params.lazy,
             extras: Mutex::new(Vec::new()),
+            bandwidth: Mutex::new(None),
             base: Instant::now(),
             last_touch: AtomicU64::new(0),
             kick: Notify::new(),
@@ -196,6 +207,17 @@ impl Check {
                 }
             }
         }
+    }
+
+    pub(crate) fn register_bandwidth(&self, plan: BandwidthPlan) {
+        let mut slot = lock(&self.bandwidth);
+        if slot.is_none() {
+            *slot = Some(plan);
+        }
+    }
+
+    pub(crate) fn bandwidth(&self) -> Option<BandwidthPlan> {
+        lock(&self.bandwidth).clone()
     }
 
     pub(crate) fn row(&self, url: &TestUrl) -> Option<Arc<PlanRow>> {

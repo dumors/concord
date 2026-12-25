@@ -20,6 +20,8 @@ use crate::smart::answered;
 
 const ROUND_CONCURRENCY: usize = 10;
 const HEAD_LIMIT: usize = 10 << 20;
+const BANDWIDTH_WINDOW: Duration = Duration::from_secs(3);
+const BANDWIDTH_CAP: u64 = 6 << 20;
 
 /// What Go's http.Client adds to a HEAD request on its own.
 fn head_headers() -> [(String, String); 1] {
@@ -157,16 +159,13 @@ impl Outbounds {
         Some(outcome)
     }
 
-    async fn probe(
+    async fn connect_test(
         &self,
         node: &Node,
         url: &str,
-        expected: &StatusRanges,
         deadline: Instant,
-    ) -> Result<(u16, bool), String> {
+    ) -> Result<http::Connection, String> {
         let target = Target::parse(url).map_err(|err| err.to_string())?;
-        let unified = self.shared.defaults.unified_delay();
-        let mut started = Instant::now();
         let dst = target.address();
         let flow = dummy_flow(dst.clone(), Network::Tcp);
         let (leaf, chain) = match self.walk(node.clone(), &flow, dst.domain(), Touch::Yes) {
@@ -193,9 +192,58 @@ impl Outbounds {
             trust: self.shared.trust.clone(),
             skip_cert_verify: false,
         };
-        let mut connection = http::connect(io, &target, &settings, &self.shared.tasks)
+        http::connect(io, &target, &settings, &self.shared.tasks)
             .await
-            .map_err(|err| err.to_string())?;
+            .map_err(|err| err.to_string())
+    }
+
+    /// Kilobits per second downloading from `url`, timed from the first body
+    /// byte so dial and TLS latency stay out of the rate.
+    async fn bandwidth_probe(&self, node: &Node, url: &str, timeout: Duration) -> Option<u32> {
+        let deadline = Instant::now() + timeout;
+        let mut connection =
+            tokio::time::timeout_at(deadline, self.connect_test(node, url, deadline))
+                .await
+                .ok()?
+                .ok()?;
+        let mut stream = connection
+            .open(Method::GET, &head_headers(), Bytes::new(), BANDWIDTH_CAP)
+            .await
+            .ok()?;
+        if !(200..300).contains(&stream.status) {
+            return None;
+        }
+        let mut bytes: u64 = 0;
+        let mut started: Option<Instant> = None;
+        loop {
+            let limit = started.map_or(deadline, |at| at + BANDWIDTH_WINDOW);
+            match tokio::time::timeout_at(limit, stream.chunk()).await {
+                Ok(Ok(Some(chunk))) => {
+                    started.get_or_insert_with(Instant::now);
+                    bytes += chunk.len() as u64;
+                    if bytes >= BANDWIDTH_CAP {
+                        break;
+                    }
+                }
+                Ok(Ok(None)) => break,
+                Ok(Err(_)) if bytes > 0 => break,
+                _ => break,
+            }
+        }
+        let elapsed = started?.elapsed().as_millis().max(1);
+        u32::try_from(bytes.saturating_mul(8) / u64::try_from(elapsed).unwrap_or(u64::MAX)).ok()
+    }
+
+    async fn probe(
+        &self,
+        node: &Node,
+        url: &str,
+        expected: &StatusRanges,
+        deadline: Instant,
+    ) -> Result<(u16, bool), String> {
+        let unified = self.shared.defaults.unified_delay();
+        let mut started = Instant::now();
+        let mut connection = self.connect_test(node, url, deadline).await?;
         let first = connection
             .send(
                 Method::HEAD,
@@ -294,6 +342,21 @@ impl Outbounds {
                 .await;
             let results = results.into_inner().unwrap_or_else(PoisonError::into_inner);
             self.feed_smart(url, &results, epoch);
+        }
+        if let Some(plan) = check.bandwidth() {
+            let mut ranked: Vec<&Node> = nodes
+                .iter()
+                .filter(|node| node.health().alive_for(&plan.delay_url))
+                .collect();
+            ranked.sort_by_key(|node| node.health().last_delay_for(&plan.delay_url));
+            for node in ranked.into_iter().take(plan.candidates) {
+                if check.version() != version {
+                    break;
+                }
+                if let Some(kbps) = self.bandwidth_probe(node, &plan.url, timeout).await {
+                    node.health().record_bandwidth(&plan.url, kbps);
+                }
+            }
         }
         self.shared.request_refresh();
         epoch

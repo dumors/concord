@@ -13,7 +13,7 @@ use concord_config::group::{GroupDef, GroupKind, LbStrategy};
 use concord_config::profile::Profile;
 
 use super::{Entry, Outbounds, PickCache};
-use crate::check::{Check, CheckParams, Source};
+use crate::check::{BandwidthPlan, Check, CheckParams, Source};
 use crate::deps::{Builtin, DEFAULT_TEST_TIMEOUT, GroupDeps};
 use crate::error::GroupError;
 use crate::group::{Group, GroupParts, Policy};
@@ -226,6 +226,21 @@ impl Builder<'_> {
                     .register_extra(explicit_url, &expected, &def.filter, interval);
             }
         }
+        if let Some(bandwidth_url) = &def.bandwidth_url {
+            let plan = BandwidthPlan {
+                url: bandwidth_url.clone(),
+                delay_url: url.clone(),
+                candidates: usize::try_from(def.bandwidth_candidates)
+                    .unwrap_or(3)
+                    .clamp(1, 10),
+            };
+            if let Some(check) = &own_check {
+                check.register_bandwidth(plan.clone());
+            }
+            for provider in &uses {
+                provider.check().register_bandwidth(plan.clone());
+            }
+        }
 
         Ok(Group::new(GroupParts {
             name: Arc::from(def.name.as_str()),
@@ -253,6 +268,7 @@ impl Builder<'_> {
                 def.exclude_type.split('|').map(str::to_string).collect()
             },
             own_check,
+            bandwidth_url: def.bandwidth_url.clone(),
             test_timeout: if def.timeout > 0 {
                 Duration::from_millis(u64::from(def.timeout))
             } else {

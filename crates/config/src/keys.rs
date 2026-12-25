@@ -111,6 +111,8 @@ pub const GROUP_T0: &[&str] = &[
     "hidden",
     "icon",
     "tolerance",
+    "bandwidth-url",
+    "bandwidth-candidates",
     "policy-priority",
     "default-selected",
     "strategy",

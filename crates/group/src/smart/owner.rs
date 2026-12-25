@@ -48,10 +48,21 @@ pub(super) struct Probe {
     ambiguous: bool,
 }
 
+/// A measured rate scales the delay score: 5 Mbps is neutral, wider is
+/// cheaper, narrower dearer, and an unmeasured node counts as 2 Mbps so a
+/// proven wide node beats an unproven one at the same delay.
+fn bandwidth_factor(kbps: u32) -> f64 {
+    if kbps == 0 {
+        return 2.5;
+    }
+    (5000.0 / f64::from(kbps)).clamp(0.2, 10.0)
+}
+
 fn scores(
     members: &Members,
     tolerance: u16,
     delays: impl Fn(usize, &Node) -> Option<Delays>,
+    bandwidth: impl Fn(&Node) -> f64,
 ) -> Arc<[Probe]> {
     let unique = members.has_unique_names();
     let mut probes: Vec<Probe> = Vec::with_capacity(members.nodes().len());
@@ -60,10 +71,10 @@ fn scores(
         let mut probe = Probe {
             ms: delays.map(|delays| delays.median),
             base: delays.map_or(0.0, |delays| {
-                f64::from(ranked_delay(delays, tolerance)) / members.factor(index)
+                f64::from(ranked_delay(delays, tolerance)) / members.factor(index) * bandwidth(node)
             }),
             median: delays.map_or(0.0, |delays| {
-                f64::from(delays.median) / members.factor(index)
+                f64::from(delays.median) / members.factor(index) * bandwidth(node)
             }),
             ambiguous: false,
         };
@@ -89,14 +100,19 @@ pub(crate) struct CandidateView<'a> {
 impl<'a> CandidateView<'a> {
     #[cfg(test)]
     pub(crate) fn from_delays(members: &'a Members, delays: &[Option<u16>]) -> CandidateView<'a> {
-        let base_scores = scores(members, 0, |i, _| {
-            let ms = delays.get(i).copied().flatten()?;
-            Some(Delays {
-                median: ms,
-                low_median: ms,
-                third_slowest: ms,
-            })
-        });
+        let base_scores = scores(
+            members,
+            0,
+            |i, _| {
+                let ms = delays.get(i).copied().flatten()?;
+                Some(Delays {
+                    median: ms,
+                    low_median: ms,
+                    third_slowest: ms,
+                })
+            },
+            |_| 1.0,
+        );
         CandidateView {
             members,
             base_scores,
@@ -248,14 +264,24 @@ impl Owner {
         }
         #[cfg(test)]
         TABLE_BUILDS.with(|builds| builds.set(builds.get() + 1));
-        let base_scores = scores(members, self.state.settings.tolerance_ms, |_index, node| {
-            let delays = node.health().delays_for(group.url());
-            #[cfg(test)]
-            if _index == 0 {
-                fire_candidates_mid_scan();
-            }
-            delays
-        });
+        let bandwidth_url = group.bandwidth_url();
+        let base_scores = scores(
+            members,
+            self.state.settings.tolerance_ms,
+            |_index, node| {
+                let delays = node.health().delays_for(group.url());
+                #[cfg(test)]
+                if _index == 0 {
+                    fire_candidates_mid_scan();
+                }
+                delays
+            },
+            |node| {
+                bandwidth_url.map_or(1.0, |url| {
+                    bandwidth_factor(node.health().bandwidth_for(url))
+                })
+            },
+        );
         let stale_members = slot
             .as_ref()
             .is_some_and(|existing| existing.members_id > members_id);
@@ -460,9 +486,12 @@ mod fixtures {
             url: &crate::TestUrl,
             tolerance: u16,
         ) -> CandidateView<'a> {
-            let base_scores = scores(members, tolerance, |index, _| {
-                health.get(index)?.delays_for(url)
-            });
+            let base_scores = scores(
+                members,
+                tolerance,
+                |index, _| health.get(index)?.delays_for(url),
+                |_| 1.0,
+            );
             CandidateView {
                 members,
                 base_scores,
