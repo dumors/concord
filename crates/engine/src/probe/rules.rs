@@ -118,10 +118,31 @@ fn is_cloudflare_exit(ip: &str) -> bool {
 }
 
 pub async fn copilot(env: &ServiceEnv<'_>) -> ServiceItem {
+    // The trace host matches no Copilot rule, so asking it first would
+    // measure whatever exit the default route takes. Ask Copilot itself
+    // (without following a redirect off its domain), then pin the trace
+    // to the exit that answer came through.
+    let mut page_request = ProbeRequest::get("https://copilot.microsoft.com/");
+    page_request.max_body = SMALL_MAX_BODY;
+    page_request.no_redirect = true;
+    let page = env.send(page_request).await;
+    let mut item = item_from(page.as_ref());
+    let Some(page) = answered(&item, &page) else {
+        return item;
+    };
+    let Some(exit) = page.chains.first().cloned() else {
+        item.status = FAILED;
+        return item;
+    };
     let result = env
-        .get("https://www.cloudflare.com/cdn-cgi/trace", SMALL_MAX_BODY)
+        .get_pinned(
+            "https://www.cloudflare.com/cdn-cgi/trace",
+            SMALL_MAX_BODY,
+            &exit,
+        )
         .await;
     let mut item = item_from(result.as_ref());
+    item.chains = page.chains.clone();
     let Some(result) = answered(&item, &result) else {
         return item;
     };

@@ -229,6 +229,40 @@ async fn claude_reads_the_trace_location_and_address() {
 }
 
 #[tokio::test]
+async fn copilot_measures_the_exit_its_own_route_took() {
+    let script = scripted(|request| {
+        if url_is(request, "copilot.microsoft.com") {
+            Some(ProbeResult {
+                status: 200,
+                chains: vec!["home-1".to_string(), "home-group".to_string()],
+                ..ProbeResult::default()
+            })
+        } else {
+            answers(200, "fl=1\nip=198.51.100.9\nloc=JP\n")
+        }
+    });
+    let item = run(&script, |env| rules::copilot(env)).await;
+    assert_eq!(
+        (item.status, item.region.as_str(), item.ip.as_str()),
+        (AVAILABLE, "JP", "198.51.100.9")
+    );
+    assert_eq!(item.chains, ["home-1", "home-group"]);
+    let seen = lock(&script.seen);
+    assert_eq!(seen.len(), 2);
+    assert!(seen[0].no_redirect);
+    assert!(url_is(&seen[1], "cloudflare.com/cdn-cgi/trace"));
+    assert_eq!(seen[1].proxy, "home-1", "the trace pins the routed exit");
+}
+
+#[tokio::test]
+async fn copilot_dead_route_never_reads_as_a_disallowed_isp() {
+    let script = scripted(|_| fails(ProbeError::Timeout));
+    let item = run(&script, |env| rules::copilot(env)).await;
+    assert_eq!(item.status, TIMEOUT);
+    assert_eq!(lock(&script.seen).len(), 1, "no trace off the dead route");
+}
+
+#[tokio::test]
 async fn gemini_reads_the_marker_and_stops_scanning_at_it() {
     for (body, status, region) in [
         (r#"junk,2,1,200,"JPNrest"#, AVAILABLE, "JP"),

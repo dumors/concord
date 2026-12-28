@@ -96,8 +96,20 @@ impl ServiceEnv<'_> {
         self.send(request).await
     }
 
-    pub async fn send(&self, mut request: ProbeRequest) -> Option<ProbeResult> {
-        request.proxy = self.proxy.to_string();
+    /// Pins one request to an outbound the caller already routed
+    /// through, where the sweep's own pin would measure another exit.
+    pub async fn get_pinned(&self, url: &str, max_body: usize, proxy: &str) -> Option<ProbeResult> {
+        let mut request = ProbeRequest::get(url);
+        request.max_body = max_body;
+        self.send_as(request, proxy).await
+    }
+
+    pub async fn send(&self, request: ProbeRequest) -> Option<ProbeResult> {
+        self.send_as(request, self.proxy).await
+    }
+
+    async fn send_as(&self, mut request: ProbeRequest, proxy: &str) -> Option<ProbeResult> {
+        request.proxy = proxy.to_string();
         request.timeout = self.timeout;
         let mut headers = vec![("User-Agent".to_string(), BROWSER_USER_AGENT.to_string())];
         for (name, value) in request.headers {
