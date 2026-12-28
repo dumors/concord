@@ -145,6 +145,7 @@ mod unit {
                 "chatgpt",
                 "claude",
                 "gemini",
+                "copilot",
                 "netflix",
                 "disney-plus",
                 "prime-video",

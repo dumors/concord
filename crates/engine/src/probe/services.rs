@@ -141,6 +141,9 @@ pub fn default_checkers() -> Vec<Checker> {
         Checker::new("chatgpt", |env| Box::pin(rules::chatgpt(env))),
         Checker::new("claude", |env| Box::pin(rules::claude(env))),
         Checker::new("gemini", |env| Box::pin(rules::gemini(env))),
+        Checker::new("copilot", |env| {
+            Box::pin(rules::reachable(env, "https://copilot.microsoft.com/"))
+        }),
         Checker::new("netflix", |env| Box::pin(rules::netflix(env))),
         Checker::new("disney-plus", |env| Box::pin(rules::disney_plus(env))),
         Checker::new("prime-video", |env| Box::pin(rules::prime_video(env))),
