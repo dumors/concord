@@ -145,6 +145,24 @@ async fn a_fallback_round_probes_two_members_at_a_time() {
 }
 
 #[tokio::test]
+async fn a_url_test_races_a_group_member_against_leaves_by_delay() {
+    let rig = Rig::new(&config(&format!(
+        "  - {{name: inner, type: select, proxies: [b]}}\n  - {{name: u, type: url-test, proxies: [inner, a], url: '{TEST_URL}', tolerance: 100}}\n"
+    )));
+    let inner = rig.out.node("inner").unwrap();
+    let a = rig.out.node("a").unwrap();
+    inner
+        .health()
+        .record(History::Configured, &key(TEST_URL), completed(1377));
+    a.health()
+        .record(History::Configured, &key(TEST_URL), completed(100));
+    assert_eq!(rig.leaf("u"), "a");
+    a.health()
+        .record(History::Configured, &key(TEST_URL), completed(2000));
+    assert_eq!(rig.leaf("u"), "b");
+}
+
+#[tokio::test]
 async fn a_pinned_fallback_member_is_dropped_once_it_dies() {
     let rig = Rig::new(&config(&format!(
         "  - {{name: f, type: fallback, proxies: [a, b], url: '{TEST_URL}'}}\n"

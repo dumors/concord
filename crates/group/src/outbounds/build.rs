@@ -212,7 +212,12 @@ impl Builder<'_> {
                     // Fallback members are often tunnelled exits whose
                     // handshakes share one front transport; probing them
                     // all at once makes healthy members fail together.
-                    concurrency: if def.kind == GroupKind::Fallback {
+                    // Tunnel carriers in a url-test race share the local
+                    // link the same way, so they get the same cap.
+                    concurrency: if def.kind == GroupKind::Fallback
+                        || own.iter().any(|item| {
+                            matches!(item.type_name(), "WireGuard" | "OpenVPN" | "Masque")
+                        }) {
                         2
                     } else {
                         10
