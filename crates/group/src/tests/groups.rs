@@ -163,6 +163,24 @@ async fn a_url_test_races_a_group_member_against_leaves_by_delay() {
 }
 
 #[tokio::test]
+async fn a_url_test_round_probes_a_smart_group_member_and_races_it() {
+    let rig = Rig::new(&config(&format!(
+        "  - {{name: inner, type: smart, proxies: [b], url: '{TEST_URL}'}}\n  - {{name: u, type: url-test, proxies: [inner, a], url: '{TEST_URL}', tolerance: 100, timeout: 5000}}\n"
+    )));
+    rig.book.get("b").set_delay(100);
+    rig.book.get("a").set_delay(900);
+    let check = rig.out.group("u").unwrap().checks().next().unwrap().clone();
+    check.check(&rig.out).await;
+    let inner = rig.out.node("inner").unwrap();
+    assert!(
+        inner.health().last_delay_for(&key(TEST_URL)) < 900,
+        "smart member delay {}",
+        inner.health().last_delay_for(&key(TEST_URL))
+    );
+    assert_eq!(rig.leaf("u"), "b");
+}
+
+#[tokio::test]
 async fn a_pinned_fallback_member_is_dropped_once_it_dies() {
     let rig = Rig::new(&config(&format!(
         "  - {{name: f, type: fallback, proxies: [a, b], url: '{TEST_URL}'}}\n"
