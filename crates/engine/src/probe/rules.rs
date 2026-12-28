@@ -84,26 +84,61 @@ pub async fn reachable(env: &ServiceEnv<'_>, url: &str) -> ServiceItem {
     item
 }
 
-/// The page itself loads from blocked regions and only says so in the
-/// body, so a plain reachability check would read green there.
+/// Cloudflare egress ranges. Copilot refuses datacenter exits like these
+/// even from supported regions, while the page itself still loads, so a
+/// reachability check reads green where the chat is unusable.
+const CLOUDFLARE_V4: [(&str, u32); 15] = [
+    ("103.21.244.0", 22),
+    ("103.22.200.0", 22),
+    ("103.31.4.0", 22),
+    ("104.16.0.0", 12),
+    ("108.162.192.0", 18),
+    ("131.0.72.0", 22),
+    ("141.101.64.0", 18),
+    ("162.158.0.0", 15),
+    ("172.64.0.0", 13),
+    ("173.245.48.0", 20),
+    ("188.114.96.0", 20),
+    ("190.93.240.0", 20),
+    ("197.234.240.0", 22),
+    ("198.41.128.0", 17),
+    ("162.159.0.0", 16),
+];
+
+fn is_cloudflare_exit(ip: &str) -> bool {
+    let Ok(addr) = ip.parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    let bits = u32::from(addr);
+    CLOUDFLARE_V4.iter().any(|(base, prefix)| {
+        let base = u32::from(base.parse::<std::net::Ipv4Addr>().expect("range"));
+        let mask = u32::MAX << (32 - prefix);
+        bits & mask == base & mask
+    })
+}
+
 pub async fn copilot(env: &ServiceEnv<'_>) -> ServiceItem {
     let result = env
-        .get("https://copilot.microsoft.com/", HTML_MAX_BODY)
+        .get("https://www.cloudflare.com/cdn-cgi/trace", SMALL_MAX_BODY)
         .await;
     let mut item = item_from(result.as_ref());
-    if let Some(result) = answered(&item, &result) {
-        item.status = if result.body_contains(&[
-            "not available in your region",
-            "isn't available in your region",
-            "not available in your country",
-            "copilot chat 不可用",
-            "在你所在的区域不可用",
-        ]) {
-            UNSUPPORTED_REGION
-        } else {
-            status_from_code(result.status)
-        };
+    let Some(result) = answered(&item, &result) else {
+        return item;
+    };
+    item.ip = trace_ip(&result.body);
+    let region = normalize_region(&trace_value(&result.body, "loc"));
+    if region.is_empty() || item.ip.is_empty() {
+        item.status = FAILED;
+        return item;
     }
+    item.status = if CLAUDE_BLOCKED_REGIONS.contains(&region.as_str()) {
+        UNSUPPORTED_REGION
+    } else if is_cloudflare_exit(&item.ip) {
+        DISALLOWED_ISP
+    } else {
+        AVAILABLE
+    };
+    item.region = region;
     item
 }
 
