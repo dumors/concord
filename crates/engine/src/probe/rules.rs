@@ -84,6 +84,29 @@ pub async fn reachable(env: &ServiceEnv<'_>, url: &str) -> ServiceItem {
     item
 }
 
+/// The page itself loads from blocked regions and only says so in the
+/// body, so a plain reachability check would read green there.
+pub async fn copilot(env: &ServiceEnv<'_>) -> ServiceItem {
+    let result = env
+        .get("https://copilot.microsoft.com/", HTML_MAX_BODY)
+        .await;
+    let mut item = item_from(result.as_ref());
+    if let Some(result) = answered(&item, &result) {
+        item.status = if result.body_contains(&[
+            "not available in your region",
+            "isn't available in your region",
+            "not available in your country",
+            "copilot chat 不可用",
+            "在你所在的区域不可用",
+        ]) {
+            UNSUPPORTED_REGION
+        } else {
+            status_from_code(result.status)
+        };
+    }
+    item
+}
+
 pub async fn claude(env: &ServiceEnv<'_>) -> ServiceItem {
     let result = env
         .get("https://claude.ai/cdn-cgi/trace", SMALL_MAX_BODY)
