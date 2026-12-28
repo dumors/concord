@@ -135,6 +135,16 @@ async fn a_fallback_takes_the_first_alive_member() {
 }
 
 #[tokio::test]
+async fn a_fallback_round_probes_two_members_at_a_time() {
+    let rig = Rig::new(&config(&format!(
+        "  - {{name: f, type: fallback, proxies: [a, b, c], url: '{TEST_URL}'}}\n  - {{name: u, type: url-test, proxies: [a, b, c], url: '{TEST_URL}'}}\n"
+    )));
+    let caps: Vec<usize> = rig.out.checks().iter().map(|c| c.concurrency()).collect();
+    assert_eq!(caps.iter().filter(|cap| **cap == 2).count(), 1, "{caps:?}");
+    assert!(caps.iter().all(|cap| *cap == 2 || *cap == 10), "{caps:?}");
+}
+
+#[tokio::test]
 async fn a_pinned_fallback_member_is_dropped_once_it_dies() {
     let rig = Rig::new(&config(&format!(
         "  - {{name: f, type: fallback, proxies: [a, b], url: '{TEST_URL}'}}\n"

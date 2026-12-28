@@ -18,7 +18,6 @@ use crate::node::Node;
 use crate::outbounds::{Outbounds, Resolved, dummy_flow};
 use crate::smart::answered;
 
-const ROUND_CONCURRENCY: usize = 10;
 const HEAD_LIMIT: usize = 10 << 20;
 const BANDWIDTH_WINDOW: Duration = Duration::from_secs(3);
 const BANDWIDTH_CAP: u64 = 6 << 20;
@@ -326,7 +325,7 @@ impl Outbounds {
             let selected = nodes.iter().filter(|node| row.matches(node.name()));
             let results = Mutex::new(Vec::new());
             stream::iter(selected)
-                .for_each_concurrent(ROUND_CONCURRENCY, |node| {
+                .for_each_concurrent(check.concurrency(), |node| {
                     let results = &results;
                     async move {
                         if check.version() == version {

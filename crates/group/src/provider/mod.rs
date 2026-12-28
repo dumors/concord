@@ -253,6 +253,7 @@ impl ProxyProvider {
             interval_secs: if health.enable { health.interval } else { 0 },
             lazy: health.lazy,
             expected: StatusRanges::parse(&health.expected_status).unwrap_or_default(),
+            concurrency: 10,
         };
         Ok(Arc::new_cyclic(|weak: &Weak<ProxyProvider>| {
             ProxyProvider {

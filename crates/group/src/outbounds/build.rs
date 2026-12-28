@@ -209,6 +209,14 @@ impl Builder<'_> {
                     interval_secs: def.interval,
                     lazy: def.lazy,
                     expected: expected.clone(),
+                    // Fallback members are often tunnelled exits whose
+                    // handshakes share one front transport; probing them
+                    // all at once makes healthy members fail together.
+                    concurrency: if def.kind == GroupKind::Fallback {
+                        2
+                    } else {
+                        10
+                    },
                 },
                 Source::static_nodes(nodes),
             ))

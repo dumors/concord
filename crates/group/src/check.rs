@@ -81,6 +81,7 @@ pub struct Check {
     lazy: bool,
     extras: Mutex<Vec<Arc<PlanRow>>>,
     bandwidth: Mutex<Option<BandwidthPlan>>,
+    concurrency: usize,
     base: Instant,
     last_touch: AtomicU64,
     kick: Notify,
@@ -102,6 +103,8 @@ pub struct CheckParams {
     pub interval_secs: u32,
     pub lazy: bool,
     pub expected: StatusRanges,
+    /// Probes in flight at once in one round.
+    pub concurrency: usize,
 }
 
 impl Check {
@@ -127,6 +130,7 @@ impl Check {
             lazy: params.lazy,
             extras: Mutex::new(Vec::new()),
             bandwidth: Mutex::new(None),
+            concurrency: params.concurrency.max(1),
             base: Instant::now(),
             last_touch: AtomicU64::new(0),
             kick: Notify::new(),
@@ -231,6 +235,10 @@ impl Check {
                     .find(|row| &row.url == url)
                     .cloned()
             })
+    }
+
+    pub fn concurrency(&self) -> usize {
+        self.concurrency
     }
 
     pub fn timeout(&self) -> Option<Duration> {
@@ -370,6 +378,7 @@ mod tests {
                 interval_secs: 60,
                 lazy: true,
                 expected: StatusRanges::default(),
+                concurrency: 10,
             },
             Source::static_nodes(Vec::new()),
         )
