@@ -17,12 +17,11 @@ use super::services::{
 /// and token calls are rejected without it.
 const DISNEY_AUTH: &str =
     "Bearer ZGlzbmV5JmJyb3dzZXImMS4wLjA.Cu56AgSfBTDag5NiRA81oLHkDZfu5L3CKadnefEAY84";
-const GEMINI_REGION_MARKER: &str = ",2,1,200,\"";
 const CLAUDE_BLOCKED_REGIONS: [&str; 10] =
     ["AF", "BY", "CN", "CU", "HK", "IR", "KP", "MO", "RU", "SY"];
 /// Google's list of Gemini regions (support.google.com/gemini/answer/13575153)
 /// names Hong Kong and Macau, so neither is here.
-const GEMINI_BLOCKED_REGIONS: [&str; 7] = ["CHN", "RUS", "BLR", "CUB", "IRN", "PRK", "SYR"];
+const GEMINI_BLOCKED_REGIONS: [&str; 7] = ["CN", "RU", "BY", "CU", "IR", "KP", "SY"];
 
 pub struct Patterns {
     youtube_region: Vec<Regex>,
@@ -187,32 +186,46 @@ pub async fn claude(env: &ServiceEnv<'_>) -> ServiceItem {
 }
 
 pub async fn gemini(env: &ServiceEnv<'_>) -> ServiceItem {
-    let result = env
-        .scan(
-            "https://gemini.google.com",
-            Arc::new(|tail: &str| gemini_code(tail).is_some()),
-        )
-        .await;
-    let mut item = item_from(result.as_ref());
-    let Some(result) = answered(&item, &result) else {
+    // The region marker sits past 800 KiB of page; scanning for it through
+    // a slow residential exit times out where a small request succeeds.
+    // Ask Gemini itself with a small cap, then pin the trace to that exit.
+    let mut page_request = ProbeRequest::get("https://gemini.google.com/");
+    page_request.max_body = SMALL_MAX_BODY;
+    page_request.no_redirect = true;
+    let page = env.send(page_request).await;
+    let mut item = item_from(page.as_ref());
+    let Some(page) = answered(&item, &page) else {
         return item;
     };
-    let Some(code) = gemini_code(&result.body).filter(|code| is_ascii_upper(code)) else {
+    let Some(exit) = page.chains.first().cloned() else {
         item.status = FAILED;
         return item;
     };
-    item.region = normalize_region(code);
-    item.status = if GEMINI_BLOCKED_REGIONS.contains(&code) {
+    let result = env
+        .get_pinned(
+            "https://www.cloudflare.com/cdn-cgi/trace",
+            SMALL_MAX_BODY,
+            &exit,
+        )
+        .await;
+    let mut item = item_from(result.as_ref());
+    item.chains = page.chains.clone();
+    let Some(result) = answered(&item, &result) else {
+        return item;
+    };
+    item.ip = trace_ip(&result.body);
+    let region = normalize_region(&trace_value(&result.body, "loc"));
+    if region.is_empty() || item.ip.is_empty() {
+        item.status = FAILED;
+        return item;
+    }
+    item.status = if GEMINI_BLOCKED_REGIONS.contains(&region.as_str()) {
         UNSUPPORTED_REGION
     } else {
         AVAILABLE
     };
+    item.region = region;
     item
-}
-
-fn gemini_code(text: &str) -> Option<&str> {
-    let start = text.find(GEMINI_REGION_MARKER)? + GEMINI_REGION_MARKER.len();
-    text.get(start..start + 3)
 }
 
 /// Folds Verge's separate iOS and Web results into one entry: the card shows a

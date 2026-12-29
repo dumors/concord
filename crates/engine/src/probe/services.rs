@@ -300,6 +300,18 @@ async fn run_with_retry(env: &ServiceEnv<'_>, checker: &Checker, timeout: Durati
         if item.status == TIMEOUT && env.ctx.has_budget(timeout) {
             item = (checker.check)(env).await;
         }
+        // Report the warm second request, the same measure as the node
+        // delay test, not the cold dial and server time of the verdict.
+        if item.delay > 0
+            && let Some(exit) = item.chains.first().cloned()
+            && let Some(warm) = env
+                .get_pinned("https://www.gstatic.com/generate_204", 0, &exit)
+                .await
+            && warm.error.is_none()
+            && warm.delay > 0
+        {
+            item.delay = warm.delay;
+        }
         item
     });
     run.catch_unwind()

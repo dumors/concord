@@ -263,30 +263,32 @@ async fn copilot_dead_route_never_reads_as_a_disallowed_isp() {
 }
 
 #[tokio::test]
-async fn gemini_reads_the_marker_and_stops_scanning_at_it() {
-    for (body, status, region) in [
-        (r#"junk,2,1,200,"JPNrest"#, AVAILABLE, "JP"),
-        (r#"junk,2,1,200,"CHNrest"#, UNSUPPORTED_REGION, "CN"),
-        (r#"junk,2,1,200,"HKGrest"#, AVAILABLE, "HK"),
-        (r#"junk,2,1,200,"MACrest"#, AVAILABLE, "MO"),
-        (r#"junk,2,1,200,"RUSrest"#, UNSUPPORTED_REGION, "RU"),
-        (r#"junk,2,1,200,"jpnrest"#, FAILED, ""),
-        (r#"junk,2,1,200,"JP"#, FAILED, ""),
-        ("no marker", FAILED, ""),
+async fn gemini_judges_the_exit_without_scanning_the_page() {
+    for (loc, status, region) in [
+        ("JP", AVAILABLE, "JP"),
+        ("CN", UNSUPPORTED_REGION, "CN"),
+        ("HK", AVAILABLE, "HK"),
+        ("RU", UNSUPPORTED_REGION, "RU"),
     ] {
-        let script = scripted(move |_| answers(200, body));
+        let script = scripted(move |request| {
+            if url_is(request, "gemini.google.com") {
+                let mut result = answers(200, "page")?;
+                result.chains = vec!["home-1".into(), "home-group".into()];
+                Some(result)
+            } else {
+                answers(200, &format!("ip=198.51.100.9\nloc={loc}\n"))
+            }
+        });
         let item = run(&script, |env| rules::gemini(env)).await;
-        assert_eq!(
-            (item.status, item.region.as_str()),
-            (status, region),
-            "{body:?}"
-        );
-
+        assert_eq!((item.status, item.region.as_str()), (status, region));
         let seen = lock(&script.seen);
-        let until = seen[0].until.as_ref().expect("the page is scanned");
-        assert!(until(r#"x,2,1,200,"JPN"#));
-        assert!(!until(r#"x,2,1,200,"JP"#));
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].until.is_none(), "no page scan through a slow exit");
+        assert_eq!(seen[1].proxy, "home-1", "the trace pins the routed exit");
     }
+    let script = scripted(|_| fails(ProbeError::Timeout));
+    let item = run(&script, |env| rules::gemini(env)).await;
+    assert_eq!(item.status, TIMEOUT);
 }
 
 #[tokio::test]
