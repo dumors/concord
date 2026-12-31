@@ -189,43 +189,59 @@ pub async fn gemini(env: &ServiceEnv<'_>) -> ServiceItem {
     // The region marker sits past 800 KiB of page; scanning for it through
     // a slow residential exit times out where a small request succeeds.
     // Ask Gemini itself with a small cap, then pin the trace to that exit.
-    let mut page_request = ProbeRequest::get("https://gemini.google.com/");
-    page_request.max_body = SMALL_MAX_BODY;
-    page_request.no_redirect = true;
-    let page = env.send(page_request).await;
-    let mut item = item_from(page.as_ref());
-    let Some(page) = answered(&item, &page) else {
-        return item;
-    };
-    let Some(exit) = page.chains.first().cloned() else {
-        item.status = FAILED;
-        return item;
-    };
-    let result = env
-        .get_pinned(
-            "https://www.cloudflare.com/cdn-cgi/trace",
-            SMALL_MAX_BODY,
-            &exit,
-        )
-        .await;
-    let mut item = item_from(result.as_ref());
-    item.chains = page.chains.clone();
-    let Some(result) = answered(&item, &result) else {
-        return item;
-    };
-    item.ip = trace_ip(&result.body);
-    let region = normalize_region(&trace_value(&result.body, "loc"));
-    if region.is_empty() || item.ip.is_empty() {
-        item.status = FAILED;
+    // One flaky dial through a volunteer must not read as detection
+    // failed while the site itself opens, so a second host retries, and
+    // a page that answered 200 stands when only the trace dial failed.
+    let mut last = ServiceItem::with_status(FAILED);
+    let mut page_ok: Option<ServiceItem> = None;
+    for host in ["https://gemini.google.com/", "https://aistudio.google.com/"] {
+        let mut page_request = ProbeRequest::get(host);
+        page_request.max_body = SMALL_MAX_BODY;
+        page_request.no_redirect = true;
+        let page = env.send(page_request).await;
+        let mut item = item_from(page.as_ref());
+        let Some(page) = answered(&item, &page) else {
+            last = item;
+            continue;
+        };
+        if page.status == 200 && page_ok.is_none() {
+            let mut ok = item.clone();
+            ok.status = AVAILABLE;
+            page_ok = Some(ok);
+        }
+        let Some(exit) = page.chains.first().cloned() else {
+            last = item;
+            continue;
+        };
+        let result = env
+            .get_pinned(
+                "https://www.cloudflare.com/cdn-cgi/trace",
+                SMALL_MAX_BODY,
+                &exit,
+            )
+            .await;
+        item = item_from(result.as_ref());
+        item.chains = page.chains.clone();
+        let Some(result) = answered(&item, &result) else {
+            last = item;
+            continue;
+        };
+        item.ip = trace_ip(&result.body);
+        let region = normalize_region(&trace_value(&result.body, "loc"));
+        if region.is_empty() || item.ip.is_empty() {
+            item.status = FAILED;
+            last = item;
+            continue;
+        }
+        item.status = if GEMINI_BLOCKED_REGIONS.contains(&region.as_str()) {
+            UNSUPPORTED_REGION
+        } else {
+            AVAILABLE
+        };
+        item.region = region;
         return item;
     }
-    item.status = if GEMINI_BLOCKED_REGIONS.contains(&region.as_str()) {
-        UNSUPPORTED_REGION
-    } else {
-        AVAILABLE
-    };
-    item.region = region;
-    item
+    page_ok.unwrap_or(last)
 }
 
 /// Folds Verge's separate iOS and Web results into one entry: the card shows a

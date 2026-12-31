@@ -162,6 +162,7 @@ struct Head {
     body: Incoming,
     chains: Vec<String>,
     route: Option<String>,
+    delay: i64,
     _sender: http1::SendRequest<Full<Bytes>>,
 }
 
@@ -206,14 +207,16 @@ impl Prober {
     }
 
     async fn fetch(&self, ctx: &Ctx, req: &ProbeRequest) -> Result<Fetched, Fail> {
-        let start = Instant::now();
         let head = tokio::select! {
             stop = ctx.done() => {
                 return Err(Fail { kind: stop.kind(), message: stop.message().to_string() });
             }
             head = self.exchange(ctx, req) => head?,
         };
-        let delay = i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
+        // Warm delay only: dial and TLS are cold-start cost the node
+        // delay test also excludes, so counting them here made service
+        // status read several times the proxy page for the same node.
+        let delay = head.delay;
 
         let mut body = Vec::new();
         if req.max_body > 0 {
@@ -246,7 +249,7 @@ impl Prober {
         let mut body = Bytes::from(req.body.clone());
         let mut hops = 0;
         loop {
-            let (sender, response, chains, route) = self
+            let (sender, response, chains, route, delay) = self
                 .round_trip(ctx, &req.proxy, &hop, &method, &headers, &body)
                 .await?;
             let (parts, incoming) = response.into_parts();
@@ -263,6 +266,7 @@ impl Prober {
                     body: incoming,
                     chains,
                     route: route.filter(|_| hops == 0),
+                    delay,
                     _sender: sender,
                 });
             };
@@ -303,6 +307,7 @@ impl Prober {
             Response<Incoming>,
             Vec<String>,
             Option<String>,
+            i64,
         ),
         Fail,
     > {
@@ -357,8 +362,10 @@ impl Prober {
                 HeaderValue::from_str(value).map_err(Fail::failed)?,
             );
         }
+        let start = Instant::now();
         let response = sender.send_request(request).await.map_err(Fail::failed)?;
-        Ok((sender, response, chains, route))
+        let delay = i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
+        Ok((sender, response, chains, route, delay))
     }
 
     async fn dial(&self, proxy: &str, address: &Address) -> Result<Dialed, Fail> {

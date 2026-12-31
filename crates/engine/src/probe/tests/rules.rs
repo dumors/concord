@@ -292,6 +292,21 @@ async fn gemini_judges_the_exit_without_scanning_the_page() {
 }
 
 #[tokio::test]
+async fn gemini_page_answer_stands_when_trace_dial_fails() {
+    let script = scripted(|request| {
+        if url_is(request, "cloudflare.com") {
+            fails(ProbeError::Failed)
+        } else {
+            let mut result = answers(200, "page")?;
+            result.chains = vec!["home-1".into(), "home-group".into()];
+            Some(result)
+        }
+    });
+    let item = run(&script, |env| rules::gemini(env)).await;
+    assert_eq!(item.status, AVAILABLE);
+}
+
+#[tokio::test]
 async fn chatgpt_folds_ios_trace_and_web_into_one_entry() {
     let script = scripted(|request| match request.url.as_str() {
         url if url.contains("ios.chat") => {
