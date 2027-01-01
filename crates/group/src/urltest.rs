@@ -20,8 +20,8 @@ use crate::outbounds::{Outbounds, Resolved, dummy_flow};
 use crate::smart::answered;
 
 const HEAD_LIMIT: usize = 10 << 20;
-const BANDWIDTH_WINDOW: Duration = Duration::from_secs(3);
-const BANDWIDTH_CAP: u64 = 6 << 20;
+const BANDWIDTH_WINDOW: Duration = Duration::from_secs(2);
+const BANDWIDTH_CAP: u64 = 2 << 20;
 
 /// What Go's http.Client adds to a HEAD request on its own.
 fn head_headers() -> [(String, String); 1] {
@@ -388,6 +388,16 @@ impl Outbounds {
             for node in ranked.into_iter().take(plan.candidates) {
                 if check.version() != version {
                     break;
+                }
+                // The plan is registered on every provider, so an
+                // unguarded round downloads through the same fastest
+                // nodes once per subscription, stealing the link
+                // from playback each time.
+                if !node
+                    .health()
+                    .bandwidth_stale(&plan.url, Duration::from_secs(1800))
+                {
+                    continue;
                 }
                 if let Some(kbps) = self.bandwidth_probe(node, &plan.url, timeout).await {
                     node.health().record_bandwidth(&plan.url, kbps);

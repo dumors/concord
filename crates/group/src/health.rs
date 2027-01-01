@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use concord_common::{TestUrl, sync::lock};
 
@@ -59,6 +59,7 @@ struct State {
     alive: bool,
     history: VecDeque<DelayRecord>,
     bandwidth_kbps: u32,
+    bandwidth_at: Option<Instant>,
 }
 
 impl State {
@@ -67,6 +68,7 @@ impl State {
             alive,
             history: VecDeque::new(),
             bandwidth_kbps: 0,
+            bandwidth_at: None,
         }
     }
 
@@ -266,13 +268,31 @@ impl NodeHealth {
         {
             let mut inner = self.lock();
             inner.admit(History::Configured, url);
-            inner
+            let state = inner
                 .extra
                 .entry(url.clone())
-                .or_insert_with(|| State::new(true))
-                .bandwidth_kbps = kbps;
+                .or_insert_with(|| State::new(true));
+            // One probe is noisy (it shares the link with live
+            // traffic); replacing the rate outright swings the
+            // score and moves sites between nodes mid-stream.
+            state.bandwidth_kbps = if state.bandwidth_kbps == 0 {
+                kbps
+            } else {
+                u32::try_from((u64::from(state.bandwidth_kbps) * 2 + u64::from(kbps)) / 3)
+                    .unwrap_or(kbps)
+            };
+            state.bandwidth_at = Some(Instant::now());
         }
         self.notify_watchers();
+    }
+
+    pub(crate) fn bandwidth_stale(&self, url: &TestUrl, age: std::time::Duration) -> bool {
+        let inner = self.lock();
+        inner
+            .extra
+            .get(url)
+            .and_then(|state| state.bandwidth_at)
+            .is_none_or(|at| at.elapsed() >= age)
     }
 
     fn notify_watchers(&self) {
@@ -495,6 +515,12 @@ mod tests {
         health.record_bandwidth(&key("bw"), 12_000);
         assert_eq!(health.bandwidth_for(&key("bw")), 12_000);
         assert_eq!(health.bandwidth_for(&key("other")), 0);
+        // A later noisy probe moves the rate only partway, and the
+        // fresh measurement is not stale for the next provider round.
+        health.record_bandwidth(&key("bw"), 3_000);
+        assert_eq!(health.bandwidth_for(&key("bw")), 9_000);
+        assert!(!health.bandwidth_stale(&key("bw"), std::time::Duration::from_secs(1800)));
+        assert!(health.bandwidth_stale(&key("other"), std::time::Duration::from_secs(1800)));
     }
 
     #[test]
