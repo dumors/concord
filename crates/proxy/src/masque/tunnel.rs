@@ -186,9 +186,9 @@ async fn send<const CAPSULES: bool>(
     incoming: &StackSend,
     link: &mut LinkSend,
 ) -> io::Result<()> {
-    let mut packets = Vec::with_capacity(1);
+    let mut packets = Vec::with_capacity(64);
     loop {
-        outgoing.recv_many(&mut packets, 1).await?;
+        outgoing.recv_many(&mut packets, 64).await?;
         for mut packet in packets.drain(..) {
             if !forwardable(&mut packet) {
                 continue;

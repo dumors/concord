@@ -158,8 +158,12 @@ fn transport(opts: &MasqueOpts) -> quinn::TransportConfig {
     let mut transport = concord_quic::transport_config();
     transport
         .initial_mtu(INITIAL_PACKET_SIZE)
-        .keep_alive_interval(Some(KEEP_ALIVE));
+        .keep_alive_interval(Some(KEEP_ALIVE))
+        .stream_receive_window(quinn::VarInt::from_u64(15_728_640).unwrap_or(quinn::VarInt::MAX))
+        .receive_window(quinn::VarInt::from_u64(67_108_864).unwrap_or(quinn::VarInt::MAX))
+        .send_window(33_554_432);
     concord_quic::configure_datagrams(&mut transport, DATAGRAM_FRAME);
+    transport.datagram_receive_buffer_size(Some(16 << 20));
     let packet = match opts.congestion_controller {
         congestion::Congestion::BbrMetaV1 => concord_quic::INITIAL_PACKET_SIZE,
         _ => u64::from(INITIAL_PACKET_SIZE),
