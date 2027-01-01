@@ -164,6 +164,10 @@ fn transport(opts: &MasqueOpts) -> quinn::TransportConfig {
         .send_window(33_554_432);
     concord_quic::configure_datagrams(&mut transport, DATAGRAM_FRAME);
     transport.datagram_receive_buffer_size(Some(16 << 20));
+    // Quinn's default send queue drops the oldest datagrams when
+    // full; a video burst of inner-TCP ACKs and requests must not
+    // silently lose packets the stack then retransmits.
+    transport.datagram_send_buffer_size(16 << 20);
     let packet = match opts.congestion_controller {
         congestion::Congestion::BbrMetaV1 => concord_quic::INITIAL_PACKET_SIZE,
         _ => u64::from(INITIAL_PACKET_SIZE),
