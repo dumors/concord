@@ -212,7 +212,7 @@ async fn drops_a_queued_check_asked_again() {
         .services
         .slots
         .clone()
-        .try_acquire_many_owned(4)
+        .try_acquire_many_owned(2)
         .unwrap();
     let ask = |prober: &Arc<Prober>| {
         let prober = prober.clone();
@@ -240,7 +240,7 @@ async fn drops_a_queued_check_asked_again() {
 #[tokio::test]
 async fn hands_the_cancelled_checks_slot_to_its_replacement() {
     let (started_tx, mut started) = mpsc::unbounded_channel();
-    let checkers: Vec<Checker> = (0..4)
+    let checkers: Vec<Checker> = (0..2)
         .map(|index| {
             let name = format!("service-{index}");
             let calls = Arc::new(AtomicUsize::new(0));
@@ -262,7 +262,7 @@ async fn hands_the_cancelled_checks_slot_to_its_replacement() {
         })
         .collect();
     let prober = prober(checkers);
-    let older: Vec<_> = (0..4)
+    let older: Vec<_> = (0..2)
         .map(|index| {
             let prober = prober.clone();
             tokio::spawn(async move {
@@ -272,7 +272,7 @@ async fn hands_the_cancelled_checks_slot_to_its_replacement() {
             })
         })
         .collect();
-    for _ in 0..4 {
+    for _ in 0..2 {
         started.recv().await.unwrap();
     }
 
@@ -284,7 +284,7 @@ async fn hands_the_cancelled_checks_slot_to_its_replacement() {
     .expect("the replacement waited behind the checks every slot was held by");
 
     assert_eq!(replacement[0].status, AVAILABLE);
-    for index in 1..4 {
+    for index in 1..2 {
         prober
             .services("", &[format!("service-{index}")], 5000)
             .await;

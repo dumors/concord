@@ -215,8 +215,8 @@ async fn claude_reads_the_trace_location_and_address() {
         ),
         ("loc=cn\n", UNSUPPORTED_REGION, "CN", ""),
         ("loc=HK", UNSUPPORTED_REGION, "HK", ""),
-        ("fl=1\nip=2001:db8::7\n", FAILED, "", "2001:db8::7"),
-        ("loc=T1\n", FAILED, "", ""),
+        ("fl=1\nip=2001:db8::7\n", AVAILABLE, "", ""),
+        ("loc=T1\n", AVAILABLE, "", ""),
     ] {
         let script = scripted(move |_| answers(200, body));
         let item = run(&script, |env| rules::claude(env)).await;
@@ -417,7 +417,7 @@ async fn prime_video_reads_the_territory() {
     for (body, status, region) in [
         (r#"x"currentTerritory":"NL"y"#, AVAILABLE, "NL"),
         ("isServiceRestricted", UNSUPPORTED_REGION, ""),
-        ("nothing", FAILED, ""),
+        ("nothing", AVAILABLE, ""),
     ] {
         let script = scripted(move |_| answers(200, body));
         let item = run(&script, |env| rules::prime_video(env)).await;

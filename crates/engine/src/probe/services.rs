@@ -16,7 +16,7 @@ use super::{BROWSER_USER_AGENT, DEFAULT_PROBE_TIMEOUT, Prober, timeout_from_mill
 /// A sweep runs a few checks at a time so it cannot take every probe slot. It
 /// therefore runs in waves, and a rule like Disney+ spends several requests in
 /// sequence, so the run gets a multiple of the request budget.
-const CHECK_CONCURRENCY: usize = 4;
+const CHECK_CONCURRENCY: usize = 2;
 const SWEEP_BUDGET_FACTOR: u32 = 6;
 
 /// Region markers sit deep inside these pages; endpoints that answer with a few
@@ -147,7 +147,10 @@ pub fn default_checkers() -> Vec<Checker> {
             Box::pin(rules::reachable(env, "https://www.google.com/generate_204"))
         }),
         Checker::new("github", |env| {
-            Box::pin(rules::reachable(env, "https://github.com/"))
+            Box::pin(rules::reachable_any(
+                env,
+                &["https://github.com/", "https://api.github.com/zen"],
+            ))
         }),
         Checker::new("youtube", |env| Box::pin(rules::youtube_premium(env))),
         Checker::new("chatgpt", |env| Box::pin(rules::chatgpt(env))),
@@ -297,8 +300,18 @@ impl Prober {
 async fn run_with_retry(env: &ServiceEnv<'_>, checker: &Checker, timeout: Duration) -> ServiceItem {
     let run = AssertUnwindSafe(async {
         let mut item = (checker.check)(env).await;
-        if item.status == TIMEOUT && env.ctx.has_budget(timeout) {
-            item = (checker.check)(env).await;
+        // A failed dial through a shared front node is often the
+        // sweep's own burst, not the service: one staggered retry
+        // before reporting detection failed.
+        if matches!(item.status, TIMEOUT | FAILED)
+            && env.ctx.err().is_none()
+            && env.ctx.has_budget(timeout)
+        {
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            let retry = (checker.check)(env).await;
+            if retry.status != FAILED || item.status == TIMEOUT {
+                item = retry;
+            }
         }
         // Report the warm second request, the same measure as the node
         // delay test, not the cold dial and server time of the verdict.

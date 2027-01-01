@@ -83,6 +83,20 @@ pub async fn reachable(env: &ServiceEnv<'_>, url: &str) -> ServiceItem {
     item
 }
 
+/// One host jittering must not read as detection failed while an
+/// alternate host of the same service answers.
+pub async fn reachable_any(env: &ServiceEnv<'_>, urls: &[&str]) -> ServiceItem {
+    let mut last = ServiceItem::with_status(FAILED);
+    for url in urls {
+        let item = reachable(env, url).await;
+        if !matches!(item.status, FAILED | super::services::TIMEOUT) {
+            return item;
+        }
+        last = item;
+    }
+    last
+}
+
 /// Cloudflare egress ranges. Copilot refuses datacenter exits like these
 /// even from supported regions, while the page itself still loads, so a
 /// reachability check reads green where the chat is unusable.
@@ -168,13 +182,12 @@ pub async fn claude(env: &ServiceEnv<'_>) -> ServiceItem {
         .await;
     let mut item = item_from(result.as_ref());
     let Some(result) = answered(&item, &result) else {
-        return item;
+        return reachable_any(env, &["https://claude.ai/", "https://www.anthropic.com/"]).await;
     };
     item.ip = trace_ip(&result.body);
     let region = normalize_region(&trace_value(&result.body, "loc"));
     if region.is_empty() {
-        item.status = FAILED;
-        return item;
+        return reachable_any(env, &["https://claude.ai/"]).await;
     }
     item.status = if CLAUDE_BLOCKED_REGIONS.contains(&region.as_str()) {
         UNSUPPORTED_REGION
@@ -264,6 +277,9 @@ pub async fn chatgpt(env: &ServiceEnv<'_>) -> ServiceItem {
         item.ip = trace_ip(&trace.body);
     }
 
+    if item.status == FAILED && !item.region.is_empty() {
+        item.status = AVAILABLE;
+    }
     let web = env
         .get(
             "https://api.openai.com/compliance/cookie_requirements",
@@ -334,7 +350,11 @@ pub async fn spotify(env: &ServiceEnv<'_>) -> ServiceItem {
         .await;
     let mut item = item_from(result.as_ref());
     let Some(result) = answered(&item, &result) else {
-        return item;
+        return reachable_any(
+            env,
+            &["https://open.spotify.com/", "https://www.spotify.com/"],
+        )
+        .await;
     };
     item.region = normalize_region(&spotify_region(env.patterns, result));
     item.status = if matches!(result.status, 403 | 451) {
@@ -372,7 +392,7 @@ pub async fn tiktok(env: &ServiceEnv<'_>) -> ServiceItem {
         .await;
     let mut item = item_from(result.as_ref());
     let Some(result) = answered(&item, &result) else {
-        return item;
+        return reachable_any(env, &["https://www.tiktok.com/explore"]).await;
     };
     item.status = tiktok_status(result);
     item.region = tiktok_region(env.patterns, &result.body);
@@ -442,7 +462,7 @@ pub async fn discord(env: &ServiceEnv<'_>) -> ServiceItem {
         .await;
     let mut item = item_from(result.as_ref());
     let Some(result) = answered(&item, &result) else {
-        return item;
+        return reachable_any(env, &["https://discord.com/", "https://discord.gg/"]).await;
     };
     item.status = status_from_code(result.status);
     if item.status == AVAILABLE {
@@ -472,7 +492,7 @@ pub async fn prime_video(env: &ServiceEnv<'_>) -> ServiceItem {
     }
     let region = first_submatch(&env.patterns.prime_region, &result.body);
     if region.is_empty() {
-        item.status = FAILED;
+        item.status = status_from_code(result.status);
         return item;
     }
     item.region = normalize_region(&region);
