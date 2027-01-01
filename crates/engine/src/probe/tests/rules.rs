@@ -16,7 +16,7 @@ use crate::probe::services::{
     ServiceEnv, ServiceItem, TIMEOUT, UNAVAILABLE, UNSUPPORTED_REGION,
 };
 
-type Respond = dyn Fn(&ProbeRequest) -> Option<ProbeResult> + Send + Sync;
+type Respond = dyn Fn(&ProbeRequest) -> ProbeResult + Send + Sync;
 
 struct Script {
     respond: Box<Respond>,
@@ -25,7 +25,7 @@ struct Script {
 
 #[async_trait]
 impl Requester for Script {
-    async fn request(&self, _ctx: &Ctx, request: ProbeRequest) -> Option<ProbeResult> {
+    async fn request(&self, _ctx: &Ctx, request: ProbeRequest) -> ProbeResult {
         let answer = (self.respond)(&request);
         lock(&self.seen).push(request);
         answer
@@ -34,7 +34,7 @@ impl Requester for Script {
 
 fn scripted<F>(respond: F) -> Script
 where
-    F: Fn(&ProbeRequest) -> Option<ProbeResult> + Send + Sync + 'static,
+    F: Fn(&ProbeRequest) -> ProbeResult + Send + Sync + 'static,
 {
     Script {
         respond: Box::new(respond),
@@ -42,15 +42,15 @@ where
     }
 }
 
-fn answers(status: u16, body: &str) -> Option<ProbeResult> {
-    Some(ProbeResult::answer(status, body))
+fn answers(status: u16, body: &str) -> ProbeResult {
+    ProbeResult::answer(status, body)
 }
 
-fn fails(error: ProbeError) -> Option<ProbeResult> {
-    Some(ProbeResult {
+fn fails(error: ProbeError) -> ProbeResult {
+    ProbeResult {
         error: Some(error),
         ..ProbeResult::default()
-    })
+    }
 }
 
 async fn run<'s, F, Fut>(script: &'s Script, rule: F) -> ServiceItem
@@ -232,11 +232,11 @@ async fn claude_reads_the_trace_location_and_address() {
 async fn copilot_measures_the_exit_its_own_route_took() {
     let script = scripted(|request| {
         if url_is(request, "copilot.microsoft.com") {
-            Some(ProbeResult {
+            ProbeResult {
                 status: 200,
                 chains: vec!["home-1".to_string(), "home-group".to_string()],
                 ..ProbeResult::default()
-            })
+            }
         } else {
             answers(200, "fl=1\nip=198.51.100.9\nloc=JP\n")
         }
@@ -272,9 +272,9 @@ async fn gemini_judges_the_exit_without_scanning_the_page() {
     ] {
         let script = scripted(move |request| {
             if url_is(request, "gemini.google.com") {
-                let mut result = answers(200, "page")?;
+                let mut result = answers(200, "page");
                 result.chains = vec!["home-1".into(), "home-group".into()];
-                Some(result)
+                result
             } else {
                 answers(200, &format!("ip=198.51.100.9\nloc={loc}\n"))
             }
@@ -297,9 +297,9 @@ async fn gemini_page_answer_stands_when_trace_dial_fails() {
         if url_is(request, "cloudflare.com") {
             fails(ProbeError::Failed)
         } else {
-            let mut result = answers(200, "page")?;
+            let mut result = answers(200, "page");
             result.chains = vec!["home-1".into(), "home-group".into()];
-            Some(result)
+            result
         }
     });
     let item = run(&script, |env| rules::gemini(env)).await;
@@ -386,11 +386,9 @@ async fn spotify_judges_code_and_payload() {
         (200, "Not available in your country", UNSUPPORTED_REGION, ""),
         (500, "", UNAVAILABLE, ""),
     ] {
-        let script = scripted(move |_| {
-            Some(ProbeResult {
-                url: "https://www.spotify.com/api/content/v1/country-selector".into(),
-                ..ProbeResult::answer(code, body)
-            })
+        let script = scripted(move |_| ProbeResult {
+            url: "https://www.spotify.com/api/content/v1/country-selector".into(),
+            ..ProbeResult::answer(code, body)
         });
         let item = run(&script, |env| rules::spotify(env)).await;
         assert_eq!(
@@ -462,25 +460,20 @@ async fn bilibili_falls_back_to_the_other_catalogue() {
     assert_eq!(lock(&neither.seen).len(), 1);
 }
 
-fn netflix_script(
-    cdn: Option<ProbeResult>,
-    first: u16,
-    second: u16,
-    location: &'static str,
-) -> Script {
+fn netflix_script(cdn: ProbeResult, first: u16, second: u16, location: &'static str) -> Script {
     let cdn = Mutex::new(cdn);
     scripted(move |request| {
         if url_is(request, "api.fast.com") {
-            return lock(&cdn).take();
+            return std::mem::take(&mut *lock(&cdn));
         }
         if url_is(request, "80018499") {
             assert!(request.no_redirect);
             let mut headers = HeaderMap::new();
             headers.insert("location", HeaderValue::from_static(location));
-            return Some(ProbeResult {
+            return ProbeResult {
                 headers,
                 ..ProbeResult::answer(302, "")
-            });
+            };
         }
         answers(
             if url_is(request, "81280792") {
@@ -545,7 +538,7 @@ async fn netflix_falls_back_to_the_title_pages() {
 
     let script = scripted(|request| {
         if url_is(request, "81280792") {
-            None
+            fails(ProbeError::Failed)
         } else {
             answers(200, "")
         }

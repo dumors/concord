@@ -62,9 +62,9 @@ struct State {
 }
 
 impl State {
-    fn new() -> Self {
+    fn new(alive: bool) -> Self {
         State {
-            alive: true,
+            alive,
             history: VecDeque::new(),
             bandwidth_kbps: 0,
         }
@@ -143,9 +143,16 @@ pub struct NodeHealth {
 
 impl Default for NodeHealth {
     fn default() -> Self {
+        NodeHealth::new(true)
+    }
+}
+
+impl NodeHealth {
+    /// `alive` is what stands until the first test.
+    pub(crate) fn new(alive: bool) -> Self {
         NodeHealth {
             inner: Mutex::new(Inner {
-                global: State::new(),
+                global: State::new(alive),
                 asked: VecDeque::new(),
                 extra: HashMap::new(),
             }),
@@ -188,6 +195,31 @@ impl Inner {
             (History::Manual, None) => {}
         }
     }
+
+    fn alive(&self, url: &TestUrl) -> bool {
+        self.extra.get(url).unwrap_or(&self.global).alive
+    }
+
+    fn delays(&self, url: &TestUrl) -> Option<Delays> {
+        let state = self.extra.get(url)?;
+        let mut buffer = [0u16; HISTORY];
+        let mut count = 0;
+        for record in state.history.iter().filter(|record| record.delay != 0) {
+            if let Some(slot) = buffer.get_mut(count) {
+                *slot = record.delay;
+                count += 1;
+            }
+        }
+        let delays = buffer.get_mut(..count)?;
+        delays.sort_unstable();
+        let high = *delays.get(count / 2)?;
+        let low_median = *delays.get(count.checked_sub(1)? / 2)?;
+        Some(Delays {
+            median: u16::try_from((u32::from(low_median) + u32::from(high)) / 2).ok()?,
+            low_median,
+            third_slowest: delays.get(count.saturating_sub(3)).copied().unwrap_or(high),
+        })
+    }
 }
 
 impl NodeHealth {
@@ -198,11 +230,13 @@ impl NodeHealth {
     }
 
     pub fn alive_for(&self, url: &TestUrl) -> bool {
+        self.lock().alive(url)
+    }
+
+    /// Its delays, and whether its last test passed, both as of one moment.
+    pub(crate) fn tested_for(&self, url: &TestUrl) -> (Option<Delays>, bool) {
         let inner = self.lock();
-        match inner.extra.get(url) {
-            Some(state) => state.alive,
-            None => inner.global.alive,
-        }
+        (inner.delays(url), inner.alive(url))
     }
 
     /// `NOT_ALIVE` when the node is dead or has no result at that URL, so the
@@ -218,6 +252,10 @@ impl NodeHealth {
         }
     }
 
+    pub(crate) fn delays_for(&self, url: &TestUrl) -> Option<Delays> {
+        self.lock().delays(url)
+    }
+
     /// Kilobits per second from the last bandwidth probe at `url`; 0 when none ran.
     pub fn bandwidth_for(&self, url: &TestUrl) -> u32 {
         let inner = self.lock();
@@ -231,7 +269,7 @@ impl NodeHealth {
             inner
                 .extra
                 .entry(url.clone())
-                .or_insert_with(State::new)
+                .or_insert_with(|| State::new(true))
                 .bandwidth_kbps = kbps;
         }
         self.notify_watchers();
@@ -252,28 +290,6 @@ impl NodeHealth {
                 }
             }
         }
-    }
-
-    pub(crate) fn delays_for(&self, url: &TestUrl) -> Option<Delays> {
-        let inner = self.lock();
-        let state = inner.extra.get(url)?;
-        let mut buffer = [0u16; HISTORY];
-        let mut count = 0;
-        for record in state.history.iter().filter(|record| record.delay != 0) {
-            if let Some(slot) = buffer.get_mut(count) {
-                *slot = record.delay;
-                count += 1;
-            }
-        }
-        let delays = buffer.get_mut(..count)?;
-        delays.sort_unstable();
-        let high = *delays.get(count / 2)?;
-        let low_median = *delays.get(count.checked_sub(1)? / 2)?;
-        Some(Delays {
-            median: u16::try_from((u32::from(low_median) + u32::from(high)) / 2).ok()?,
-            low_median,
-            third_slowest: delays.get(count.saturating_sub(3)).copied().unwrap_or(high),
-        })
     }
 
     /// The global state and each tested URL's, URLs in sorted order.
@@ -343,7 +359,10 @@ impl NodeHealth {
             inner.global.alive = alive;
             inner.global.put(record);
             inner.admit(history, url);
-            let state = inner.extra.entry(url.clone()).or_insert_with(State::new);
+            let state = inner
+                .extra
+                .entry(url.clone())
+                .or_insert_with(|| State::new(matched));
             state.alive = matched;
             state.put(DelayRecord {
                 delay: if matched { delay } else { 0 },

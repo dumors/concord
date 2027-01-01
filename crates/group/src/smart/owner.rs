@@ -7,9 +7,12 @@ use concord_common::FlowMeta;
 use concord_common::sync::lock;
 use futures_util::future::{Either, join_all, select};
 
-use super::latency::ranked_delay;
-use super::{Actions, Arbitrate, DEFAULT_HALF_LIFE, FlowEnd, FlowTap, Settings, SmartState, Stamp};
-use crate::group::{Emptiness, Group, Members, Touch};
+use super::wait::ranked_delay;
+use super::{
+    Actions, Arbitrate, DEFAULT_HALF_LIFE, FlowEnd, FlowTap, Salt, Settings, SmartState, Stamp,
+    Traffic,
+};
+use crate::group::{Group, Members, Touch};
 use crate::health::{Delays, History, Outcome};
 use crate::node::Node;
 use crate::outbounds::Outbounds;
@@ -46,6 +49,7 @@ pub(super) struct Probe {
     base: f64,
     median: f64,
     ambiguous: bool,
+    alive: bool,
 }
 
 /// A measured rate scales the delay score: 5 Mbps is neutral, wider is
@@ -61,13 +65,13 @@ fn bandwidth_factor(kbps: u32) -> f64 {
 fn scores(
     members: &Members,
     tolerance: u16,
-    delays: impl Fn(usize, &Node) -> Option<Delays>,
+    tested: impl Fn(usize, &Node) -> (Option<Delays>, bool),
     bandwidth: impl Fn(&Node) -> f64,
 ) -> Arc<[Probe]> {
     let unique = members.has_unique_names();
     let mut probes: Vec<Probe> = Vec::with_capacity(members.nodes().len());
     for (index, node) in members.nodes().iter().enumerate() {
-        let delays = delays(index, node);
+        let (delays, alive) = tested(index, node);
         let mut probe = Probe {
             ms: delays.map(|delays| delays.median),
             base: delays.map_or(0.0, |delays| {
@@ -77,6 +81,7 @@ fn scores(
                 f64::from(delays.median) / members.factor(index) * bandwidth(node)
             }),
             ambiguous: false,
+            alive,
         };
         if !unique
             && let Some(first) = members
@@ -93,8 +98,10 @@ fn scores(
 
 /// Immutable, version-paired view of a smart group's members and pre-divided base scores.
 pub(crate) struct CandidateView<'a> {
-    members: &'a Members,
+    pub(super) members: &'a Members,
     pub(super) base_scores: Arc<[Probe]>,
+    /// An external provider of the group has not loaded yet, so members are still to come.
+    pub(super) awaits_provider: bool,
 }
 
 impl<'a> CandidateView<'a> {
@@ -104,18 +111,19 @@ impl<'a> CandidateView<'a> {
             members,
             0,
             |i, _| {
-                let ms = delays.get(i).copied().flatten()?;
-                Some(Delays {
+                let delays = delays.get(i).copied().flatten().map(|ms| Delays {
                     median: ms,
                     low_median: ms,
                     third_slowest: ms,
-                })
+                });
+                (delays, delays.is_some())
             },
             |_| 1.0,
         );
         CandidateView {
             members,
             base_scores,
+            awaits_provider: false,
         }
     }
 
@@ -149,8 +157,22 @@ impl<'a> CandidateView<'a> {
         self.members.id()
     }
 
-    pub fn learning_id(&self, index: usize) -> Option<u64> {
-        (!self.base_scores.get(index)?.ambiguous).then(|| self.id())
+    /// Another member has the same name, so what was learned under it may be either's.
+    pub fn is_ambiguous(&self, index: usize) -> bool {
+        self.base_scores
+            .get(index)
+            .is_none_or(|probe| probe.ambiguous)
+    }
+
+    pub(super) fn is_unavailable(&self, index: usize) -> bool {
+        self.members
+            .nodes()
+            .get(index)
+            .is_some_and(Node::is_unavailable)
+    }
+
+    pub fn is_alive(&self, index: usize) -> bool {
+        self.base_scores.get(index).is_some_and(|probe| probe.alive)
     }
 
     pub fn index_of(&self, name: &str) -> Option<usize> {
@@ -182,6 +204,7 @@ struct Table {
     epoch: u64,
     members_id: u64,
     base_scores: Arc<[Probe]>,
+    awaits_provider: bool,
 }
 
 impl Owner {
@@ -190,18 +213,20 @@ impl Owner {
         max_failed: u32,
         interval: Duration,
         probe_timeout: Duration,
+        salt: Salt,
     ) -> Owner {
+        let settings = Settings {
+            tolerance_ms: tolerance,
+            max_failed,
+            half_life: if interval.is_zero() {
+                DEFAULT_HALF_LIFE
+            } else {
+                interval
+            },
+            probe_timeout,
+        };
         Owner {
-            state: SmartState::new(Settings {
-                tolerance_ms: tolerance,
-                max_failed,
-                half_life: if interval.is_zero() {
-                    DEFAULT_HALF_LIFE
-                } else {
-                    interval
-                },
-                probe_timeout,
-            }),
+            state: SmartState::new(settings, salt),
             table: Mutex::new(None),
         }
     }
@@ -220,17 +245,22 @@ impl Owner {
         touch: Touch,
     ) -> usize {
         let candidates = self.candidates(group, members);
-        let site = Outbounds::smart_site(flow, host);
+        let traffic = Traffic {
+            network: flow.network,
+            site: group.shared().memory.site_key(flow, host),
+        };
         let pin = group.shared().selections.get(group.name());
         let touch = touch == Touch::Yes;
-        let (index, actions) = self.state.pick(
-            Stamp::now(),
-            site.as_deref(),
-            &candidates,
-            pin.as_deref(),
-            touch,
-        );
+        let (index, actions) =
+            self.state
+                .pick(Stamp::now(), traffic, &candidates, pin.as_deref(), touch);
         if touch {
+            if actions.revoke_pin
+                && let Some(pin) = &pin
+                && group.shared().selections.revoke(group.name(), pin)
+            {
+                group.shared().route.moved();
+            }
             run(group, actions);
         }
         index
@@ -239,7 +269,7 @@ impl Owner {
     /// See `SmartState::next_change`; for the member `Group::now` shows.
     pub fn next_change(&self, group: &Group) -> Option<Duration> {
         let members = group.members();
-        if members.emptiness() != Emptiness::NotEmpty {
+        if members.nodes().is_empty() {
             return None;
         }
         let candidates = self.candidates(group, &members);
@@ -260,6 +290,7 @@ impl Owner {
             return CandidateView {
                 members,
                 base_scores: Arc::clone(&table.base_scores),
+                awaits_provider: table.awaits_provider,
             };
         }
         #[cfg(test)]
@@ -269,12 +300,12 @@ impl Owner {
             members,
             self.state.settings.tolerance_ms,
             |_index, node| {
-                let delays = node.health().delays_for(group.url());
+                let tested = node.health().tested_for(group.url());
                 #[cfg(test)]
                 if _index == 0 {
                     fire_candidates_mid_scan();
                 }
-                delays
+                tested
             },
             |node| {
                 bandwidth_url.map_or(1.0, |url| {
@@ -282,6 +313,7 @@ impl Owner {
                 })
             },
         );
+        let awaits_provider = group.awaits_provider(members);
         let stale_members = slot
             .as_ref()
             .is_some_and(|existing| existing.members_id > members_id);
@@ -290,11 +322,13 @@ impl Owner {
                 epoch,
                 members_id,
                 base_scores: Arc::clone(&base_scores),
+                awaits_provider,
             });
         }
         CandidateView {
             members,
             base_scores,
+            awaits_provider,
         }
     }
 }
@@ -327,18 +361,8 @@ pub(crate) fn run(group: &Arc<Group>, actions: Actions) {
         return;
     };
     let shared = group.shared();
-    if actions.revoke_pin && shared.selections.revoke(group.name()) {
-        shared.route.moved();
-    }
     if actions.refresh {
         shared.request_refresh();
-    }
-    if actions.probe_all {
-        let group = group.clone();
-        let outbounds = outbounds.clone();
-        shared.tasks.spawn(async move {
-            join_all(group.checks().map(|check| check.check(&outbounds))).await;
-        });
     }
     if !actions.probe.is_empty() {
         let group = group.clone();
@@ -430,16 +454,21 @@ impl SmartFlow {
     }
 
     pub(crate) fn dial_succeeded(&self, now: Stamp, elapsed: Duration) {
-        for (group, tap) in &self.taps {
-            if tap.dial_succeeded(now, elapsed) {
-                group.shared().request_refresh();
-            }
+        for (_, tap) in &self.taps {
+            tap.dial_succeeded(now, elapsed);
         }
     }
 
-    pub fn with_tls(mut self, tls: bool) -> Self {
+    /// For a flow whose dial opens no connection through the member, such as a datagram session.
+    pub fn dial_took(&self, elapsed: Duration) {
+        for (_, tap) in &self.taps {
+            tap.dial_took(elapsed);
+        }
+    }
+
+    pub fn with_handshake(mut self, handshake: bool) -> Self {
         for (_, tap) in &mut self.taps {
-            tap.tls = tls;
+            tap.handshake = handshake;
         }
         self
     }
@@ -462,6 +491,7 @@ impl SmartFlow {
     fn download(&self, answer: impl Fn(&FlowTap) -> Option<Actions>) {
         for (group, tap) in &self.taps {
             if let Some(actions) = answer(tap) {
+                group.shared().unsaved.note_learned();
                 run(group, actions);
             }
         }
@@ -489,12 +519,16 @@ mod fixtures {
             let base_scores = scores(
                 members,
                 tolerance,
-                |index, _| health.get(index)?.delays_for(url),
+                |index, _| {
+                    let health = health.get(index);
+                    health.map_or((None, false), |health| health.tested_for(url))
+                },
                 |_| 1.0,
             );
             CandidateView {
                 members,
                 base_scores,
+                awaits_provider: false,
             }
         }
     }
