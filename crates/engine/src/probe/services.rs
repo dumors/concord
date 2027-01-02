@@ -16,7 +16,7 @@ use super::{BROWSER_USER_AGENT, Prober, timeout_or_default};
 /// A sweep runs a few checks at a time so it cannot take every probe slot. It
 /// therefore runs in waves, and a rule like Disney+ spends several requests in
 /// sequence, so the run gets a multiple of the request budget.
-const CHECK_CONCURRENCY: usize = 2;
+const CHECK_CONCURRENCY: usize = 4;
 const SWEEP_BUDGET_FACTOR: u32 = 6;
 
 /// Region markers sit deep inside these pages; endpoints that answer with a few
@@ -222,7 +222,12 @@ impl Prober {
             return Vec::new();
         }
         let timeout = timeout_or_default(timeout);
-        let sweep = Ctx::new(timeout.checked_mul(SWEEP_BUDGET_FACTOR).unwrap_or(timeout));
+        // Budget by waves: a fixed factor cancelled later services
+        // still queued behind the concurrency slots, so only the
+        // first few ever reported without a manual re-tap.
+        let waves = wanted.len().div_ceil(CHECK_CONCURRENCY) as u32;
+        let factor = SWEEP_BUDGET_FACTOR.max(waves * 3);
+        let sweep = Ctx::new(timeout.checked_mul(factor).unwrap_or(timeout));
 
         let (contexts, _claimed) = self.claim_services(&sweep, &wanted);
         let checks = wanted

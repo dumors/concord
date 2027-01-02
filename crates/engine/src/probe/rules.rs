@@ -278,9 +278,9 @@ pub async fn chatgpt(env: &ServiceEnv<'_>) -> ServiceItem {
         item.ip = trace_ip(&trace.body);
     }
 
-    if item.status == FAILED && !item.region.is_empty() {
-        item.status = AVAILABLE;
-    }
+    // A trace answer only proves the exit reaches Cloudflare; the
+    // iOS refusal text above is the usability signal, and promoting
+    // on region alone painted blocked exits green.
     let web = env
         .get(
             "https://api.openai.com/compliance/cookie_requirements",

@@ -349,6 +349,16 @@ async fn chatgpt_folds_ios_trace_and_web_into_one_entry() {
         (UNSUPPORTED_REGION, "CN")
     );
 
+    let challenged = scripted(|request| match request.url.as_str() {
+        url if url.contains("ios.chat") => answers(403, "challenge"),
+        url if url.contains("cdn-cgi/trace") => answers(200, "ip=2001:db8::7\nloc=jp\n"),
+        _ => answers(200, "{}"),
+    });
+    assert_eq!(
+        run(&challenged, |env| rules::chatgpt(env)).await.status,
+        FAILED
+    );
+
     let down = scripted(|request| {
         if request.url.contains("ios.chat") {
             fails(ProbeError::Timeout)
