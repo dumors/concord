@@ -367,6 +367,28 @@ async fn a_download_books_a_success_and_answers_the_flow() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_large_flow_at_a_sustained_trickle_demotes_its_node_for_the_site() {
+    let state = state();
+    let t0 = base();
+    let names = names(&["a", "b"]);
+    let cands = cands(&names, &[10, 20]);
+    assert_eq!(pick(&state, t0, Some("x"), &cands), A);
+    let tap = state.flow(held(&state, "a"), key("x"), Network::Tcp, true);
+    tap.on_upload();
+    tap.on_download();
+    advance(Duration::from_secs(60)).await;
+    let ended = tap.finish(FlowEnd {
+        download: 2 << 20,
+        remote_first: Some(true),
+        cancelled: false,
+        remote_failed: None,
+    });
+    assert!(ended.refresh);
+    assert_eq!(pick(&state, at(t0, 60), Some("x"), &cands), B);
+    assert_eq!(pick(&state, at(t0, 60), Some("y"), &cands), A);
+}
+
 #[test]
 fn failures_on_two_distinct_sites_without_a_success_count_against_the_node() {
     let settings = Settings {

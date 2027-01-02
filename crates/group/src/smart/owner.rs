@@ -13,7 +13,7 @@ use super::{
     Traffic,
 };
 use crate::group::{Group, Members, Touch};
-use crate::health::{Delays, History, Outcome};
+use crate::health::{BANDWIDTH_FRESH_AGE, Delays, History, Outcome, bandwidth_factor};
 use crate::node::Node;
 use crate::outbounds::Outbounds;
 
@@ -50,16 +50,6 @@ pub(super) struct Probe {
     median: f64,
     ambiguous: bool,
     alive: bool,
-}
-
-/// A measured rate scales the delay score: 5 Mbps is neutral, wider is
-/// cheaper, narrower dearer, and an unmeasured node counts as 2 Mbps so a
-/// proven wide node beats an unproven one at the same delay.
-fn bandwidth_factor(kbps: u32) -> f64 {
-    if kbps == 0 {
-        return 2.5;
-    }
-    (5000.0 / f64::from(kbps)).clamp(0.2, 10.0)
 }
 
 fn scores(
@@ -309,7 +299,7 @@ impl Owner {
             },
             |node| {
                 bandwidth_url.map_or(1.0, |url| {
-                    bandwidth_factor(node.health().bandwidth_for(url))
+                    bandwidth_factor(node.health().fresh_bandwidth_for(url, BANDWIDTH_FRESH_AGE))
                 })
             },
         );

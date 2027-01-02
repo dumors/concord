@@ -13,8 +13,8 @@ use super::select::Summary;
 use super::site::SiteBook;
 use super::wait::{Level, millis};
 use super::{
-    Actions, Arbitrate, CandidateView, Cut, Learned, NO_RESPONSE, SITE_LIMIT, Salt, Settings,
-    SiteKey, Stamp, TRIAL_MISSES,
+    Actions, Arbitrate, CandidateView, Cut, Learned, NO_RESPONSE, SITE_LIMIT, SLOW_FLOW_BYTES,
+    SLOW_FLOW_KBPS, Salt, Settings, SiteKey, Stamp, TRIAL_MISSES,
 };
 use crate::members::Names;
 
@@ -671,6 +671,37 @@ impl Book {
         settings: &Settings,
     ) -> Actions {
         if answered {
+            // A large finished flow at a trickle demotes for this site only.
+            let slow = (!end.cancelled
+                && end.remote_first == Some(true)
+                && end.download >= SLOW_FLOW_BYTES)
+                .then(|| flow.upload_at.map(|at| now.since(&at)))
+                .flatten()
+                .filter(|elapsed| {
+                    end.download.saturating_mul(8)
+                        < SLOW_FLOW_KBPS
+                            .saturating_mul(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+                });
+            if let Some(elapsed) = slow {
+                let side = self.side_mut(flow.network);
+                let known = side
+                    .sites
+                    .get(flow.site)
+                    .is_some_and(|entry| !entry.is_demoted(flow.node));
+                if known {
+                    tracing::info!(
+                        "[Smart] slow flow {} B in {} ms through {}, demoting it for the site",
+                        end.download,
+                        elapsed.as_millis(),
+                        flow.node
+                    );
+                    side.sites.demote(flow.site, flow.node);
+                    return Actions {
+                        refresh: true,
+                        ..Actions::default()
+                    };
+                }
+            }
             return Actions::default();
         }
         if end.download > 0 {

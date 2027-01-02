@@ -67,6 +67,8 @@ const RTO_FLOOR: Duration = Duration::from_secs(1);
 const RTO_VARIATION_MIN: Duration = Duration::from_millis(200);
 
 const SITE_TTL: Duration = Duration::from_secs(3600);
+const SLOW_FLOW_BYTES: u64 = 2 << 20;
+const SLOW_FLOW_KBPS: u64 = 1000;
 const NO_RESPONSE: Duration = Duration::from_secs(3);
 const SITE_LIMIT: usize = 4096;
 const SITE_KEPT: usize = 1024;
@@ -207,6 +209,16 @@ impl SmartState {
             }
             actions.revoke_pin |= touch;
         }
+        let before = if touch {
+            flow.site.and_then(|site| {
+                book.side(flow.network)
+                    .sites
+                    .get(site)
+                    .map(|entry| (entry.node.clone(), entry.is_demoted(&entry.node)))
+            })
+        } else {
+            None
+        };
         let summary = || {
             cached.unwrap_or_else(|| self.summarize(&book, flow.network, aligned, candidates, now))
         };
@@ -225,7 +237,19 @@ impl SmartState {
                 Some(sites.insert(site, name, now))
             };
             if let Some(entry) = entry {
-                entry.select(name, choice.trial);
+                entry.select_moved(name, choice.trial);
+            }
+            if let Some((from, demoted)) = &before
+                && from.as_ref() != name.as_ref()
+            {
+                let reason = if choice.trial.is_some() {
+                    "trial"
+                } else if *demoted {
+                    "failover"
+                } else {
+                    "score"
+                };
+                tracing::info!("[Smart] site pick {from} -> {name} ({reason})");
             }
         }
         (choice.to, finish(&mut book, touch, actions))
@@ -266,7 +290,11 @@ impl SmartState {
         if let Some(index) = current
             && (entry.is_problem() || !entry.is_demoted(&entry.node))
         {
-            if entry.is_problem() || !entry.has_waited() || candidates.is_ambiguous(index) {
+            if entry.is_problem()
+                || !entry.has_waited()
+                || entry.settling()
+                || candidates.is_ambiguous(index)
+            {
                 return Move::to(index);
             }
             return scorer

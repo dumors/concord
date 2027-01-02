@@ -9,6 +9,7 @@ use super::wait::{CLEARLY_SLOWER, Wait};
 use super::{SITE_KEPT, SITE_LIMIT, SITE_PROBLEM_NODES, SITE_TTL, Salt, Stamp};
 
 const SITE_WAITS: usize = 4;
+pub(super) const MOVE_WAITS: u8 = 4;
 
 /// The site of a flow as the memory knows it: a salted hash, so that no name is kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -76,6 +77,7 @@ pub(super) struct Site {
     pub cut: bool,
     /// The last two waits through `node` since the site came to it, the newest first.
     recent: [Option<f32>; 2],
+    moved_waits: Option<u8>,
     /// The wait that sent the site to `node` untried, until `node` has shown its own.
     trial: Option<f32>,
     waits: Vec<Wait>,
@@ -90,7 +92,21 @@ impl Site {
         self.node = node.clone();
         self.cut = false;
         self.recent = [None; 2];
+        self.moved_waits = None;
         self.trial = trial;
+    }
+
+    /// A pick moved the site; it owes `MOVE_WAITS` answered flows before moving again.
+    pub fn select_moved(&mut self, node: &Arc<str>, trial: Option<f32>) {
+        if self.node == *node {
+            return;
+        }
+        self.select(node, trial);
+        self.moved_waits = Some(0);
+    }
+
+    pub fn settling(&self) -> bool {
+        self.moved_waits.is_some_and(|waits| waits < MOVE_WAITS)
     }
 
     pub fn has_waited(&self) -> bool {
@@ -144,6 +160,9 @@ impl Site {
         if self.node != *node {
             return None;
         }
+        if let Some(waits) = &mut self.moved_waits {
+            *waits = waits.saturating_add(1);
+        }
         self.aged = false;
         let [last, _] = self.recent;
         self.recent = [Some(ms), last];
@@ -160,6 +179,7 @@ impl Site {
         self.cut = false;
         self.demoted.clear();
         self.recent = [None; 2];
+        self.moved_waits = None;
         self.trial = None;
         self.waits.iter_mut().for_each(Wait::age);
     }
@@ -282,6 +302,7 @@ impl SiteBook {
             aged: false,
             cut: false,
             recent: [None; 2],
+            moved_waits: None,
             trial: None,
             waits: Vec::new(),
             flows: Vec::new(),

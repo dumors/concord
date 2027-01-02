@@ -17,6 +17,7 @@ use crate::selection::SelectionStore;
 use crate::smart::{SmartMemory, Unsaved};
 
 const LOOP_REPORT_INTERVAL: Duration = Duration::from_secs(3);
+pub(crate) const PROBE_CONCURRENCY: usize = 10;
 
 /// Which network the outbounds are on, so a test started on an earlier one can be told apart.
 #[derive(Default)]
@@ -90,6 +91,10 @@ pub(crate) struct Shared {
     loop_reports: Mutex<HashMap<Arc<str>, Instant>>,
     pub missing_reported: AtomicBool,
     pub etag_support: bool,
+    /// Scheduled delay probes in flight across every check, not per check.
+    pub probe_budget: Arc<tokio::sync::Semaphore>,
+    /// One bandwidth download at a time across every check.
+    pub bandwidth_probe: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Shared {
@@ -114,6 +119,8 @@ impl Shared {
             loop_reports: Mutex::new(HashMap::new()),
             missing_reported: AtomicBool::new(false),
             etag_support: deps.etag_support,
+            probe_budget: Arc::new(tokio::sync::Semaphore::new(PROBE_CONCURRENCY)),
+            bandwidth_probe: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 

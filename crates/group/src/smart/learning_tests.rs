@@ -104,6 +104,20 @@ fn a_site_leaves_after_two_waits_that_another_member_should_beat_and_then_stays(
 }
 
 #[test]
+fn a_moved_site_owes_answered_flows_before_it_moves_again() {
+    let mut world = World::new(&[20, 60]);
+    assert_eq!(
+        world.visits(tcp(Some(X)), 3, |node| [600, 80][node]),
+        [A, A, B]
+    );
+    assert_eq!(
+        world.visits(tcp(Some(X)), 3, |node| [300, 2900][node]),
+        [B, B, B]
+    );
+    assert_eq!(world.pick(tcp(Some(X))), A);
+}
+
+#[test]
 fn one_slow_wait_between_usual_ones_moves_nothing() {
     let mut world = World::new(&[20, 60]);
     for ms in [40, 900, 40, 900, 40, 900] {

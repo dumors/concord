@@ -14,7 +14,7 @@ use tokio::time::Instant;
 use crate::TestUrl;
 use crate::check::{Check, PlanRow};
 use crate::group::Touch;
-use crate::health::{History, Outcome, ProbeResult, StatusRanges};
+use crate::health::{BANDWIDTH_PROBE_AGE, History, Outcome, ProbeResult, StatusRanges};
 use crate::node::Node;
 use crate::outbounds::{Outbounds, Resolved, dummy_flow};
 use crate::smart::answered;
@@ -241,7 +241,12 @@ impl Outbounds {
 
     /// Kilobits per second downloading from `url`, timed from the first body
     /// byte so dial and TLS latency stay out of the rate.
-    async fn bandwidth_probe(&self, node: &Node, url: &str, timeout: Duration) -> Option<u32> {
+    async fn bandwidth_probe(
+        &self,
+        node: &Node,
+        url: &str,
+        timeout: Duration,
+    ) -> Option<(u32, u64, Duration)> {
         let deadline = Instant::now() + timeout;
         let mut connection =
             tokio::time::timeout_at(deadline, self.connect_test(node, url, deadline))
@@ -256,12 +261,16 @@ impl Outbounds {
             return None;
         }
         let mut bytes: u64 = 0;
+        let mut first_chunk: u64 = 0;
         let mut started: Option<Instant> = None;
         loop {
             let limit = started.map_or(deadline, |at| at + BANDWIDTH_WINDOW);
             match tokio::time::timeout_at(limit, stream.chunk()).await {
                 Ok(Ok(Some(chunk))) => {
-                    started.get_or_insert_with(Instant::now);
+                    if started.is_none() {
+                        started = Some(Instant::now());
+                        first_chunk = chunk.len() as u64;
+                    }
                     bytes += chunk.len() as u64;
                     if bytes >= BANDWIDTH_CAP {
                         break;
@@ -272,8 +281,14 @@ impl Outbounds {
                 _ => break,
             }
         }
-        let elapsed = started?.elapsed().as_millis().max(1);
-        u32::try_from(bytes.saturating_mul(8) / u64::try_from(elapsed).unwrap_or(u64::MAX)).ok()
+        // The first chunk arrived before the clock started; do not count it.
+        let counted = bytes.checked_sub(first_chunk).filter(|&n| n > 0)?;
+        let elapsed = started?.elapsed();
+        let millis = elapsed.as_millis().max(1);
+        let kbps =
+            u32::try_from(counted.saturating_mul(8) / u64::try_from(millis).unwrap_or(u64::MAX))
+                .ok()?;
+        Some((kbps, bytes, elapsed))
     }
 
     async fn open(
@@ -365,6 +380,10 @@ impl Outbounds {
                 .for_each_concurrent(check.concurrency(), |node| {
                     let results = &results;
                     async move {
+                        let Ok(_permit) = self.shared.probe_budget.clone().acquire_owned().await
+                        else {
+                            return;
+                        };
                         if check.version() == version {
                             let outcome = self
                                 .url_test_node(node, url, expected, timeout, History::Configured)
@@ -389,18 +408,29 @@ impl Outbounds {
                 if check.version() != version {
                     break;
                 }
-                // The plan is registered on every provider, so an
-                // unguarded round downloads through the same fastest
-                // nodes once per subscription, stealing the link
-                // from playback each time.
+                // One download at a time, and one claim per node.
+                let Ok(_probing) = self.shared.bandwidth_probe.try_lock() else {
+                    break;
+                };
                 if !node
                     .health()
-                    .bandwidth_stale(&plan.url, Duration::from_secs(1800))
+                    .claim_bandwidth(&plan.url, BANDWIDTH_PROBE_AGE)
                 {
                     continue;
                 }
-                if let Some(kbps) = self.bandwidth_probe(node, &plan.url, timeout).await {
-                    node.health().record_bandwidth(&plan.url, kbps);
+                tracing::info!("[Bandwidth] probe {} start", node.name());
+                match self.bandwidth_probe(node, &plan.url, timeout).await {
+                    Some((kbps, bytes, elapsed)) => {
+                        tracing::info!(
+                            "[Bandwidth] probe {} done {kbps} kbps ({bytes} B in {} ms)",
+                            node.name(),
+                            elapsed.as_millis()
+                        );
+                        node.health().record_bandwidth(&plan.url, kbps);
+                    }
+                    None => {
+                        tracing::info!("[Bandwidth] probe {} failed", node.name());
+                    }
                 }
             }
         }

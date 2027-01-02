@@ -16,7 +16,7 @@ use tokio::time::Instant;
 
 use crate::TestUrl;
 use crate::check::Check;
-use crate::health::{HealthWatch, NodeHealth, StatusRanges};
+use crate::health::{BANDWIDTH_FRESH_AGE, HealthWatch, NodeHealth, StatusRanges, bandwidth_factor};
 pub use crate::members::Members;
 use crate::node::{Leaf, Node};
 use crate::priority::{Priority, normalize_factor};
@@ -496,7 +496,11 @@ impl Group {
             .cached
             .as_ref()
             .is_some_and(|cached| cached.members_id > members_id);
-        let chosen = if stale_members {
+        let before = state
+            .cached
+            .as_ref()
+            .map(|cached| cached.node.name().clone());
+        let (chosen, reason) = if stale_members {
             let mut prev = state.node.clone();
             self.fastest(&mut prev, nodes, pin.as_deref(), url, tolerance)
         } else {
@@ -507,6 +511,13 @@ impl Group {
                 .cached
                 .as_ref()
                 .is_none_or(|cached| !cached.node.same(&chosen));
+        if changed && let Some(before) = &before {
+            tracing::info!(
+                "[Group] {} pick {before} -> {} ({reason})",
+                self.parts.name,
+                chosen.name()
+            );
+        }
         if !stale_members {
             state.cached = Some(Cached {
                 epoch,
@@ -529,20 +540,20 @@ impl Group {
         pin: Option<&str>,
         url: &TestUrl,
         tolerance: u16,
-    ) -> Node {
+    ) -> (Node, &'static str) {
         if let Some(pin) = pin
             && let Some(node) = nodes
                 .iter()
                 .find(|node| node.name().as_ref() == pin && node.health().alive_for(url))
         {
             *previous = Some(node.clone());
-            return node.clone();
+            return (node.clone(), "pin");
         }
         if let Some(bandwidth_url) = &self.parts.bandwidth_url
-            && let Some(chosen) = self.widest(previous, nodes, url, bandwidth_url)
+            && let Some(chosen) = self.widest(previous, nodes, url, bandwidth_url, tolerance)
         {
             *previous = Some(chosen.clone());
-            return chosen;
+            return (chosen, "bandwidth");
         }
         let usable = nodes.iter().find(|node| !node.is_unavailable());
         let mut fast = usable
@@ -574,40 +585,35 @@ impl Group {
         });
         let chosen = keep.cloned().unwrap_or(fast);
         *previous = Some(chosen.clone());
-        chosen
+        (chosen, "delay")
     }
 
-    /// The widest measured member, unless the previous pick is within two
-    /// thirds of it: bandwidth probes are noisy and switching drops streams.
+    /// Best delay-and-bandwidth score; see `bandwidth_choice`.
     fn widest(
         &self,
         previous: &Option<Node>,
         nodes: &[Node],
         url: &TestUrl,
         bandwidth_url: &TestUrl,
+        tolerance: u16,
     ) -> Option<Node> {
-        let mut best: Option<(&Node, u32)> = None;
-        for node in nodes {
-            if node.is_unavailable() || !node.health().alive_for(url) {
-                continue;
-            }
-            let kbps = node.health().bandwidth_for(bandwidth_url);
-            if kbps > 0 && best.is_none_or(|(_, top)| kbps > top) {
-                best = Some((node, kbps));
-            }
-        }
-        let (best, top) = best?;
-        if let Some(prev) = previous
-            && nodes.iter().any(|node| prev.same(node))
-            && !prev.is_unavailable()
-            && prev.health().alive_for(url)
-        {
-            let kept = u64::from(prev.health().bandwidth_for(bandwidth_url));
-            if kept > 0 && kept * 3 >= u64::from(top) * 2 {
-                return Some(prev.clone());
-            }
-        }
-        Some(best.clone())
+        let rows: Vec<Option<(u16, u32)>> = nodes
+            .iter()
+            .map(|node| {
+                (!node.is_unavailable() && node.health().alive_for(url)).then(|| {
+                    (
+                        node.health().last_delay_for(url),
+                        node.health()
+                            .fresh_bandwidth_for(bandwidth_url, BANDWIDTH_FRESH_AGE),
+                    )
+                })
+            })
+            .collect();
+        let previous = previous
+            .as_ref()
+            .and_then(|prev| nodes.iter().position(|node| prev.same(node)));
+        let index = bandwidth_choice(&rows, previous, tolerance)?;
+        nodes.get(index).cloned()
     }
 
     /// The name the host shows as the current pick; empty for load balancing.
@@ -697,6 +703,59 @@ impl Group {
         let mut fail = lock(&self.fail);
         fail.checking = false;
         fail.count = 0;
+    }
+}
+
+/// Rows are `(delay_ms, fresh_kbps)`; only a measured collapse moves the previous pick.
+fn bandwidth_choice(
+    rows: &[Option<(u16, u32)>],
+    previous: Option<usize>,
+    tolerance: u16,
+) -> Option<usize> {
+    let score = |row: (u16, u32)| f64::from(row.0) * bandwidth_factor(row.1);
+    let mut best: Option<(usize, f64)> = None;
+    let mut widest = 0_u32;
+    for (index, row) in rows.iter().enumerate() {
+        let Some(row) = *row else { continue };
+        if row.1 == 0 {
+            continue;
+        }
+        widest = widest.max(row.1);
+        let scored = score(row);
+        if best.is_none_or(|(_, least)| scored < least) {
+            best = Some((index, scored));
+        }
+    }
+    let (best, least) = best?;
+    if let Some(previous) = previous
+        && let Some(row) = rows.get(previous).copied().flatten()
+        && ((row.1 > 0 && u64::from(row.1) * 3 >= u64::from(widest) * 2)
+            || score(row) <= least + f64::from(tolerance))
+    {
+        return Some(previous);
+    }
+    Some(best)
+}
+
+#[cfg(test)]
+mod bandwidth_choice_tests {
+    use super::bandwidth_choice;
+
+    #[test]
+    fn a_fast_unmeasured_pick_is_not_taken_by_a_slow_measured_one() {
+        let rows = [Some((80, 0)), Some((400, 20_000))];
+        assert_eq!(bandwidth_choice(&rows, Some(0), 50), Some(0));
+        assert_eq!(bandwidth_choice(&rows, None, 50), Some(1));
+    }
+
+    #[test]
+    fn a_measured_collapse_moves_the_pick_and_a_stale_rate_does_not() {
+        let rows = [Some((80, 1_000)), Some((100, 20_000))];
+        assert_eq!(bandwidth_choice(&rows, Some(0), 50), Some(1));
+        let stale = [Some((80, 0)), Some((100, 0))];
+        assert_eq!(bandwidth_choice(&stale, Some(0), 50), None);
+        let close = [Some((300, 14_000)), Some((100, 20_000))];
+        assert_eq!(bandwidth_choice(&close, Some(0), 50), Some(0));
     }
 }
 

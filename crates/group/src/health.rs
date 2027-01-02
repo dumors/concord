@@ -6,6 +6,14 @@ use std::time::{Instant, SystemTime};
 use concord_common::{TestUrl, sync::lock};
 
 const HISTORY: usize = 10;
+pub(crate) const BANDWIDTH_PROBE_AGE: std::time::Duration = std::time::Duration::from_secs(1800);
+pub(crate) const BANDWIDTH_FRESH_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Bounded rate scaling of a delay score: 5 Mbps neutral, unmeasured counts as 2 Mbps.
+pub(crate) fn bandwidth_factor(kbps: u32) -> f64 {
+    let kbps = if kbps == 0 { 2000 } else { kbps };
+    (5000.0 / f64::from(kbps)).sqrt().clamp(0.5, 3.0)
+}
 pub const NOT_ALIVE: u16 = 0xffff;
 
 /// An empty list accepts every status, which is what `*` and the empty string mean.
@@ -60,6 +68,7 @@ struct State {
     history: VecDeque<DelayRecord>,
     bandwidth_kbps: u32,
     bandwidth_at: Option<Instant>,
+    bandwidth_attempted_at: Option<Instant>,
 }
 
 impl State {
@@ -69,6 +78,7 @@ impl State {
             history: VecDeque::new(),
             bandwidth_kbps: 0,
             bandwidth_at: None,
+            bandwidth_attempted_at: None,
         }
     }
 
@@ -264,6 +274,18 @@ impl NodeHealth {
         inner.extra.get(url).map_or(0, |state| state.bandwidth_kbps)
     }
 
+    /// The measured rate while younger than `age`, else 0.
+    pub(crate) fn fresh_bandwidth_for(&self, url: &TestUrl, age: std::time::Duration) -> u32 {
+        let inner = self.lock();
+        inner
+            .extra
+            .get(url)
+            .map_or(0, |state| match state.bandwidth_at {
+                Some(at) if at.elapsed() < age => state.bandwidth_kbps,
+                _ => 0,
+            })
+    }
+
     pub(crate) fn record_bandwidth(&self, url: &TestUrl, kbps: u32) {
         {
             let mut inner = self.lock();
@@ -282,17 +304,27 @@ impl NodeHealth {
                     .unwrap_or(kbps)
             };
             state.bandwidth_at = Some(Instant::now());
+            state.bandwidth_attempted_at = state.bandwidth_at;
         }
         self.notify_watchers();
     }
 
-    pub(crate) fn bandwidth_stale(&self, url: &TestUrl, age: std::time::Duration) -> bool {
-        let inner = self.lock();
-        inner
+    /// Claims the one probe of this node at `url` for `age`, failure included.
+    pub(crate) fn claim_bandwidth(&self, url: &TestUrl, age: std::time::Duration) -> bool {
+        let mut inner = self.lock();
+        inner.admit(History::Configured, url);
+        let state = inner
             .extra
-            .get(url)
-            .and_then(|state| state.bandwidth_at)
-            .is_none_or(|at| at.elapsed() >= age)
+            .entry(url.clone())
+            .or_insert_with(|| State::new(true));
+        if state
+            .bandwidth_attempted_at
+            .is_some_and(|at| at.elapsed() < age)
+        {
+            return false;
+        }
+        state.bandwidth_attempted_at = Some(Instant::now());
+        true
     }
 
     fn notify_watchers(&self) {
@@ -519,8 +551,16 @@ mod tests {
         // fresh measurement is not stale for the next provider round.
         health.record_bandwidth(&key("bw"), 3_000);
         assert_eq!(health.bandwidth_for(&key("bw")), 9_000);
-        assert!(!health.bandwidth_stale(&key("bw"), std::time::Duration::from_secs(1800)));
-        assert!(health.bandwidth_stale(&key("other"), std::time::Duration::from_secs(1800)));
+        assert_eq!(
+            health.fresh_bandwidth_for(&key("bw"), BANDWIDTH_FRESH_AGE),
+            9_000
+        );
+        assert!(!health.claim_bandwidth(&key("bw"), BANDWIDTH_PROBE_AGE));
+        assert!(health.claim_bandwidth(&key("other"), BANDWIDTH_PROBE_AGE));
+        assert!(!health.claim_bandwidth(&key("other"), BANDWIDTH_PROBE_AGE));
+        assert!((bandwidth_factor(0) - 1.58).abs() < 0.01);
+        assert_eq!(bandwidth_factor(50_000), 0.5);
+        assert_eq!(bandwidth_factor(100), 3.0);
     }
 
     #[test]
